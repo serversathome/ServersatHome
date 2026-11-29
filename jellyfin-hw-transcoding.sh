@@ -14,6 +14,14 @@
 #      was started with Docker Compose (Dockge, plain compose), it offers to
 #      add the passthrough to the compose file (a backup is kept) and
 #      recreates the container. Otherwise it prints exactly what to add.
+#      What it adds is read from this host, never assumed:
+#        Intel / AMD: group_add with the GIDs that own this host's render
+#                     and card nodes (each commented with its device), and
+#                     devices: /dev/dri.
+#        NVIDIA:      runtime: nvidia plus NVIDIA_VISIBLE_DEVICES and
+#                     NVIDIA_DRIVER_CAPABILITIES=all in environment: when
+#                     Docker has the nvidia runtime (TrueNAS does once the
+#                     NVIDIA driver is on); a deploy: GPU reservation if not.
 #   5. Sets Dashboard > Playback > Transcoding to exactly what the GPU can
 #      do (acceleration type, device, decode codecs, 10-bit, HEVC/AV1 encode,
 #      Intel low-power encoders, HDR tone mapping) by editing Jellyfin's
@@ -21,7 +29,15 @@
 #      login or API key needed; every other setting in the file is kept and
 #      a backup is left next to it.
 #
+# Intel on the linuxserver image: if full HDR tone mapping (OpenCL) is
+# missing, the script says how to add linuxserver's jellyfin-opencl-intel mod.
+#
 # Safe to re-run. Nothing is changed without asking (unless --yes).
+# Set NO_COLOR=1 for plain output.
+#
+# Works on any Linux host that runs Jellyfin in Docker: TrueNAS SCALE,
+# Ubuntu, Debian, a Proxmox VM (with the GPU passed through) or a Proxmox
+# LXC (with /dev/dri passed in). Needs bash, python3 and Docker.
 #
 # Run as root on the Docker host (TrueNAS shell, or any Linux Docker host):
 #   sudo su -c "wget -O jellyfin-hw-transcoding.sh https://raw.githubusercontent.com/serversathome/ServersatHome/refs/heads/main/jellyfin-hw-transcoding.sh && bash jellyfin-hw-transcoding.sh"
@@ -34,15 +50,34 @@
 # shellcheck disable=SC2015
 set -uo pipefail
 
-# ── Helpers ─────────────────────────────────────────────────────────────────
-info() { echo ">>> $*"; }
-ok()   { echo "    ✔ $*"; }
-warn() { echo "⚠️  $*"; }
-die()  { echo "❌ $*" >&2; exit 1; }
+# ── Output ──────────────────────────────────────────────────────────────────
+# Colors only on a terminal (and never with NO_COLOR). Long messages are
+# wrapped and indented so they stay readable in a narrow shell window.
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    B=$'\e[1m'; D=$'\e[2m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+else
+    B=""; D=""; G=""; Y=""; R=""; C=""; N=""
+fi
+TOTAL_STEPS=5
+# _wrap <first-line prefix> <text>: wrapped at 76 columns, later lines indented 4.
+_wrap() {
+    local first="$1" line n=0; shift
+    while IFS= read -r line; do
+        if [ $n -eq 0 ]; then echo "$first$line"; else echo "    $line"; fi
+        n=1
+    done < <(printf '%s\n' "$*" | fold -s -w 72)
+}
+step()   { echo ""; echo "${B}${C}Step $1 of $TOTAL_STEPS · $2${N}"; }
+say()    { _wrap "  " "$*"; }
+detail() { _wrap "  ${D}" "$*"; [ -n "$D" ] && printf '%s' "$N"; }
+ok()     { _wrap "  ${G}✔${N} " "$*"; }
+note()   { _wrap "  ${C}ℹ${N} " "$*"; }
+warn()   { _wrap "  ${Y}⚠${N} " "$*"; }
+die()    { echo "" >&2; _wrap "  ${R}✖${N} " "$*" >&2; echo "" >&2; exit 1; }
 declare -a TODO_LIST=()
 todo() { TODO_LIST+=("$*"); warn "$*"; }
 
-usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { awk 'NR > 2 && /^# =+$/ { exit } NR > 2' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 
 CONTAINER=""; ASSUME_YES=0
 while [ $# -gt 0 ]; do
@@ -58,8 +93,10 @@ done
 # confirm <question>  -> 0 for yes
 confirm() {
     local a
-    [ "$ASSUME_YES" = 1 ] && { echo "$1 (yes/no): yes (--yes)"; return 0; }
-    read -rp "$1 (yes/no): " a
+    echo ""
+    [ "$ASSUME_YES" = 1 ] && { _wrap "  ${B}?${N} " "$1 [y/N] yes (--yes)"; return 0; }
+    _wrap "  ${B}?${N} " "$1"
+    read -rp "    Continue? [y/N] " a
     [[ "$a" =~ ^[Yy]([Ee][Ss])?$ ]]
 }
 
@@ -67,17 +104,18 @@ confirm() {
 wait_for() {
     local what="$1" timeout="$2"; shift 2
     local waited=0
-    echo "Waiting for $what (up to ${timeout}s)..." >&2
+    say "Waiting for $what (this can take up to $(( timeout / 60 )) minutes)..."
     until "$@" >/dev/null 2>&1; do
         sleep 5; waited=$(( waited + 5 ))
-        if [ "$waited" -ge "$timeout" ]; then warn "Timed out waiting for $what." >&2; return 1; fi
-        [ $(( waited % 30 )) -eq 0 ] && echo "    ... still waiting (${waited}s of ${timeout}s)" >&2
+        [ "$waited" -ge "$timeout" ] && return 1
+        [ $(( waited % 30 )) -eq 0 ] && detail "still waiting (${waited}s so far)"
     done
     return 0
 }
 
 WORK_DIR=$(mktemp -d)
-trap 'rm -rf "$WORK_DIR"' EXIT
+PATCHED=""
+trap 'rm -rf "$WORK_DIR"; [ -n "$PATCHED" ] && rm -f "$PATCHED"' EXIT
 
 # jpy '<python expression over d>' — evaluate against JSON on stdin.
 jpy() {
@@ -95,16 +133,68 @@ if r is None:
     sys.exit(0)
 print(r if not isinstance(r, (dict, list)) else json.dumps(r))' "$1"
 }
+
+# Friendly names for what the script prints.
+codec_names() {  # "h264,hevc" -> "H.264, HEVC"
+    local c out=()
+    IFS=, read -ra cs <<<"$1"
+    for c in "${cs[@]}"; do
+        case "$c" in
+            h264) out+=("H.264") ;; hevc) out+=("HEVC") ;; mpeg2video) out+=("MPEG-2") ;;
+            vc1) out+=("VC-1") ;; vp8) out+=("VP8") ;; vp9) out+=("VP9") ;; av1) out+=("AV1") ;;
+            "") ;; *) out+=("$c") ;;
+        esac
+    done
+    [ "${#out[@]}" -gt 0 ] || { echo "none"; return; }
+    local IFS=$'\x1f'; local joined="${out[*]}"; echo "${joined//$'\x1f'/, }"
+}
+accel_name() {
+    case "$1" in
+        qsv) echo "Intel Quick Sync (QSV)" ;; vaapi) echo "VA-API" ;; nvenc) echo "NVIDIA NVENC" ;;
+        none|"") echo "None (software only)" ;; *) echo "$1" ;;
+    esac
+}
+# "Intel Corporation CometLake-S GT2 [UHD Graphics 630] (rev 03)" -> "Intel UHD Graphics 630 (CometLake-S GT2)"
+pretty_gpu() {
+    python3 - "$1" "$2" <<'PY'
+import re, sys
+name, vendor = sys.argv[1].strip(), sys.argv[2]
+if vendor == "nvidia":
+    print(name if name.lower().startswith("nvidia") else "NVIDIA " + name); sys.exit()
+name = re.sub(r"\s*\(rev [0-9a-f]+\)\s*$", "", name)
+brackets = [b for b in re.findall(r"\[([^\]]+)\]", name) if b != "AMD/ATI"]
+rest = re.sub(r"\[[^\]]*\]", "", name)
+rest = re.sub(r"^(Intel Corporation|Advanced Micro Devices, Inc\.|AMD)\s*", "", rest).strip()
+brand = {"intel": "Intel", "amd": "AMD"}.get(vendor, "")
+if brackets:
+    model = brackets[-1] if brackets[-1].lower().startswith(brand.lower()) else f"{brand} {brackets[-1]}"
+    print(f"{model} ({rest})" if rest else model)
+else:
+    print(f"{brand} {rest}".strip() or sys.argv[1])
+PY
+}
 # ── Pre-flight ──────────────────────────────────────────────────────────────
 [ "$(id -u)" -eq 0 ] || die "Run this script as root (sudo su)."
-command -v docker  >/dev/null 2>&1 || die "docker not found."
-command -v python3 >/dev/null 2>&1 || die "python3 not found."
-docker info >/dev/null 2>&1 || die "Cannot talk to the Docker daemon (on TrueNAS: enable the Apps service)."
+command -v docker  >/dev/null 2>&1 || die "Docker isn't installed on this machine. Run this script where Jellyfin's container runs (inside the VM or LXC on Proxmox)."
+command -v python3 >/dev/null 2>&1 || die "python3 isn't installed. Install it (Ubuntu/Debian/Proxmox: apt install python3) and run this script again."
+docker info >/dev/null 2>&1 || die "Docker isn't answering. Start it (Ubuntu/Debian: systemctl start docker; TrueNAS: enable the Apps service) and run this script again."
+# Docker Compose v2 (docker compose) or the older standalone docker-compose.
+COMPOSE=()
+if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
+elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose); fi
+# In an LXC container (common on Proxmox) /sys shows the host's GPU even when
+# /dev/dri has not been passed into the container.
+IN_LXC=0
+{ [ "$(systemd-detect-virt -c 2>/dev/null)" = lxc ] || grep -qa 'container=lxc' /proc/1/environ 2>/dev/null; } && IN_LXC=1
 
 # ── 1. The Jellyfin container ───────────────────────────────────────────────
 # Any container whose image repository is called "jellyfin" (tag and
 # registry ignored), so Jellyseerr, Jellystat and friends are not offered.
-info "Jellyfin container"
+echo ""
+echo "${B}Jellyfin hardware transcoding setup${N}"
+detail "Finds your GPU, tests what it can do, and sets Jellyfin up to use it. Nothing is changed without asking first."
+
+step 1 "Finding your Jellyfin container"
 if [ -z "$CONTAINER" ]; then
     mapfile -t CANDIDATES < <(docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.State}}' | python3 -c '
 import re, sys
@@ -115,24 +205,24 @@ for line in sys.stdin:
     if repo.rsplit("/", 1)[-1].lower() == "jellyfin":
         print(f"{name}\t{image}\t{state}")')
     case "${#CANDIDATES[@]}" in
-        0) die "No Jellyfin container found (no container runs an image named 'jellyfin'). Pass it with --container NAME." ;;
+        0) die "No Jellyfin container found on this host (no container uses an image named 'jellyfin'). If yours has a different image, run the script with --container NAME." ;;
         1) CONTAINER="${CANDIDATES[0]%%$'\t'*}" ;;
         *)
-            echo "Several Jellyfin containers found:"
+            say "There are several Jellyfin containers here:"
             for i in "${!CANDIDATES[@]}"; do
                 IFS=$'\t' read -r n img st <<<"${CANDIDATES[$i]}"
-                printf '  %d) %-20s %-45s %s\n' "$(( i + 1 ))" "$n" "$img" "$st"
+                printf '    %d) %-20s %s%s%s\n' "$(( i + 1 ))" "$n" "$D" "$img, $st" "$N"
             done
-            [ "$ASSUME_YES" = 1 ] && die "Several Jellyfin containers; pick one with --container NAME."
+            [ "$ASSUME_YES" = 1 ] && die "There are several Jellyfin containers; pick one with --container NAME."
             while :; do
-                read -rp "Which one [1-${#CANDIDATES[@]}]: " pick
+                read -rp "    Which one should be set up? [1-${#CANDIDATES[@]}] " pick
                 if [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#CANDIDATES[@]}" ]; then
                     CONTAINER="${CANDIDATES[$(( pick - 1 ))]%%$'\t'*}"; break
                 fi
             done ;;
     esac
 fi
-docker inspect "$CONTAINER" >/dev/null 2>&1 || die "No container named '$CONTAINER'."
+docker inspect "$CONTAINER" >/dev/null 2>&1 || die "There is no container called '$CONTAINER'."
 
 # inspect_container -> sets C_* from docker inspect (image, state, GPU access,
 # compose labels, user, how to reach port 8096).
@@ -164,6 +254,7 @@ out = {
     "C_FILES": labels.get("com.docker.compose.project.config_files", ""),
     "C_ENVFILES": labels.get("com.docker.compose.project.environment_file", ""),
     "C_CFGDIR": env.get("JELLYFIN_CONFIG_DIR", ""), "C_MOUNTS": json.dumps(mounts),
+    "C_MODS": env.get("DOCKER_MODS", ""),
 }
 for k, v in out.items():
     print(k + "=" + shlex.quote(str(v)))')
@@ -172,8 +263,9 @@ for k, v in out.items():
 }
 inspect_container
 JELLYFIN_IMAGE="$C_IMAGE"
-echo "    Container: $CONTAINER ($JELLYFIN_IMAGE, $C_STATE)"
-[ -n "$C_PROJECT" ] && echo "    Compose:   project '$C_PROJECT', service '$C_SERVICE' (${C_FILES:-no compose file recorded})"
+ok "Found ${B}$CONTAINER${N}$([ "$C_STATE" = running ] || echo " (currently $C_STATE)")"
+detail "Image: $JELLYFIN_IMAGE"
+[ -n "$C_PROJECT" ] && detail "Started by Docker Compose: ${C_FILES:-compose file not recorded}"
 
 # ── 2. GPU detection ────────────────────────────────────────────────────────
 #   NVIDIA : needs the NVIDIA driver on the host (TrueNAS: Apps > Settings >
@@ -201,7 +293,11 @@ detect_gpu() {
         esac
     done
     if [ "$GPU_VENDOR" != "none" ] && [ ! -c "$GPU_RENDER" ]; then
-        GPU_NOTE="render node $GPU_RENDER is not a character device; cannot pass it to Jellyfin"
+        if [ "$IN_LXC" = 1 ]; then
+            GPU_NOTE="This is an LXC container: the host has a ${GPU_VENDOR^^} GPU, but $GPU_RENDER hasn't been passed into this container. On Proxmox: select the LXC, then Resources > Add > Device Passthrough, add $GPU_RENDER (and /dev/dri/card0), restart the LXC and run this script again."
+        else
+            GPU_NOTE="The ${GPU_VENDOR^^} GPU is listed, but $GPU_RENDER doesn't exist on this machine, so Docker can't hand it to Jellyfin."
+        fi
         GPU_VENDOR="none"
     fi
     if [ "$GPU_VENDOR" != "none" ]; then
@@ -211,29 +307,28 @@ detect_gpu() {
     fi
 }
 detect_gpu
-info "GPU"
+step 2 "Looking for a GPU"
 GPU_DRI_NODES=$(find /dev/dri -maxdepth 1 -name 'card*' -o -name 'renderD*' 2>/dev/null | sed 's|.*/||' | sort | tr '\n' ' ')
-GPU_DISPLAYS=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | sed 's/^/      /')
-echo "    Checked: nvidia-smi, render nodes under /dev/dri, PCI display adapters"
-echo "    /dev/dri: ${GPU_DRI_NODES:-(absent)}"
-echo "    Display adapters (lspci):"; echo "${GPU_DISPLAYS:-      (none listed)}"
-case "$GPU_VENDOR" in
-    none)
-        echo "    Result: no usable GPU."
-        if [ -n "$GPU_DISPLAYS" ] && ! printf '%s\n' "$GPU_DISPLAYS" | grep -viE '1234:1111|qemu|bochs|virtio|vmware|hyper-v|microsoft corporation|red hat' | grep -q .; then
-            echo "    Every display adapter is a virtual one, so this host is a VM and the physical GPU"
-            echo "    has not been passed through. Pass it to the VM (PCI passthrough; a renderD* node"
-            echo "    then appears under /dev/dri) and re-run this script."
-        elif [[ "$GPU_DRI_NODES" == *card* ]]; then
-            echo "    A display device exists but no renderD* node: its driver is not loaded or the GPU"
-            echo "    has no video engine Jellyfin can use."
-        fi
-        [ -n "$GPU_NOTE" ] && echo "    $GPU_NOTE"
-        echo "    Nothing was changed; Jellyfin keeps its current transcoding settings."
-        exit 0 ;;
-    nvidia) echo "    Result: NVIDIA ${GPU_NAME:-GPU} (NVENC/NVDEC)${GPU_NOTE:+; note: $GPU_NOTE}" ;;
-    *)      echo "    Result: ${GPU_VENDOR^^} ${GPU_NAME:-GPU} via $GPU_RENDER${GPU_NOTE:+; note: $GPU_NOTE}" ;;
-esac
+GPU_DISPLAYS=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | sed 's/^[0-9a-f:.]* //')
+if [ "$GPU_VENDOR" = none ]; then
+    warn "No GPU that Jellyfin can use was found, so Jellyfin will keep transcoding on the CPU."
+    if [ -n "$GPU_DISPLAYS" ] && ! printf '%s\n' "$GPU_DISPLAYS" | grep -viE '1234:1111|qemu|bochs|virtio|vmware|hyper-v|microsoft corporation|red hat' | grep -q .; then
+        say "This looks like a virtual machine whose real GPU hasn't been passed through. Pass the GPU to the VM (on Proxmox: Hardware > Add > PCI Device), then run this script again."
+    elif [[ "$GPU_DRI_NODES" == *card* ]]; then
+        say "There is a display device, but no video engine Jellyfin can use: its driver isn't loaded, or the GPU can't encode video."
+    fi
+    [ -n "$GPU_NOTE" ] && say "$GPU_NOTE"
+    echo ""
+    detail "What was checked: nvidia-smi, /dev/dri (${GPU_DRI_NODES:-empty}), and the PCI display adapters:"
+    printf '%s\n' "${GPU_DISPLAYS:-(none)}" | sed "s/^/      ${D}/; s/\$/${N}/"
+    echo ""
+    say "Nothing was changed."
+    exit 0
+fi
+GPU_PRETTY=$(pretty_gpu "${GPU_NAME:-${GPU_VENDOR^^} GPU}" "$GPU_VENDOR")
+ok "Found ${B}$GPU_PRETTY${N}"
+[ "$GPU_VENDOR" != nvidia ] && detail "Device: $GPU_RENDER"
+[ -n "$GPU_NOTE" ] && note "$GPU_NOTE"
 
 # ── 3. What can the GPU really do? ──────────────────────────────────────────
 # Measured with Jellyfin's own ffmpeg in a one-off container from the same
@@ -312,23 +407,30 @@ rm -rf "$T"; exit 0
 EOF
 )
 gpu_tonemap_summary() {
-    if [ "$GPU_TONEMAP" = 1 ] && [ "$GPU_VPP" = 1 ]; then echo "on (OpenCL, plus Intel VPP for HDR10)"
-    elif [ "$GPU_TONEMAP" = 1 ]; then echo "on (OpenCL/CUDA)"
-    elif [ "$GPU_VPP" = 1 ]; then echo "HDR10 only, via the Intel driver (VPP); no OpenCL runtime in this image, so HLG/Dolby Vision are not tone mapped"
-    else echo "off (no OpenCL runtime in this image and no driver tone mapping)"; fi
+    if [ "$GPU_TONEMAP" = 1 ]; then echo "Full (HDR10, HLG and Dolby Vision)"
+    elif [ "$GPU_VPP" = 1 ]; then echo "HDR10 only (through Intel's driver)"
+    else echo "Not available"; fi
+}
+# "H.264, HEVC (incl. 10-bit), VP9 (incl. 10-bit)"
+decode_summary() {
+    local list; list=$(codec_names "$GPU_DEC")
+    [ "$GPU_HEVC10" = 1 ] && list=${list/HEVC/HEVC (incl. 10-bit)}
+    [ "$GPU_VP9_10" = 1 ] && list=${list/VP9/VP9 (incl. 10-bit)}
+    if [ "$GPU_REXT12" = 1 ]; then list+=", HEVC RExt (10/12-bit)"
+    elif [ "$GPU_REXT10" = 1 ]; then list+=", HEVC RExt (10-bit)"; fi
+    echo "$list"
 }
 probe_gpu() {
     local out rc
-    echo "    Measuring what the $GPU_VENDOR GPU can decode/encode with Jellyfin's ffmpeg in a throwaway"
-    echo "    container (docker run --rm $JELLYFIN_IMAGE; nothing stays behind)..."
+    say "Running a quick test with Jellyfin's own ffmpeg in a temporary container. This takes a minute or so, and nothing is left behind."
     case "$GPU_VENDOR" in
         nvidia) out=$(timeout 900 docker run --rm -u 0 --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all --entrypoint /bin/bash "$JELLYFIN_IMAGE" -c "$PROBE_NVIDIA" 2>&1) ;;
         *)      out=$(timeout 900 docker run --rm -u 0 --device /dev/dri:/dev/dri -e RENDER="$GPU_RENDER" --entrypoint /bin/bash "$JELLYFIN_IMAGE" -c "$PROBE_VAAPI" 2>&1) ;;
     esac
     rc=$?
     if [ $rc -ne 0 ]; then
-        GPU_NOTE="GPU probe container failed (exit $rc): $(printf '%s' "$out" | grep -v '^vainfo:' | tail -2 | tr '\n' ' ')"
-        [ "$GPU_VENDOR" = nvidia ] && GPU_NOTE+=" Is the NVIDIA Container Toolkit installed? ($NVIDIA_DRIVER_HINT)"
+        GPU_NOTE="The GPU test couldn't run (exit code $rc): $(printf '%s' "$out" | grep -v '^vainfo:' | tail -2 | tr '\n' ' ')"
+        [ "$GPU_VENDOR" = nvidia ] && GPU_NOTE+=" Is the NVIDIA Container Toolkit installed? To fix: $NVIDIA_DRIVER_HINT."
         return 1
     fi
     local parsed
@@ -369,12 +471,13 @@ else:
 dedupe = lambda xs: sorted(set(xs), key=["h264", "hevc", "mpeg2video", "vc1", "vp8", "vp9", "av1"].index)
 notes = []
 if os.environ["VENDOR"] != "nvidia":
+    pretty = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}
     for c in dedupe(enc):
         if flags.get("encfail_" + c):
-            notes.append(c + " encode is listed by the driver but a test encode failed; hardware " + c + " encoding stays off")
-    bad_lp = [c for c in dedupe(lp) if not flags.get("lpok_" + c)]
+            notes.append("warn:The driver says it can encode " + pretty[c] + ", but a test encode failed, so " + pretty[c] + " hardware encoding stays off.")
+    bad_lp = [c for c in dedupe(lp) if not flags.get("lpok_" + c) and not flags.get("encfail_" + c)]
     if bad_lp:
-        notes.append("low-power " + "/".join(bad_lp) + " encoding is listed by the driver but a test encode failed (i915 HuC firmware not loaded?); the normal encoder is used instead")
+        notes.append("info:Low-power " + " and ".join(pretty[c] for c in bad_lp) + " encoding is not available here (it needs the Intel HuC firmware). Jellyfin uses the regular encoder instead, which works fine: nothing to do.")
     enc = [c for c in enc if not flags.get("encfail_" + c)]
     lp = [c for c in lp if flags.get("lpok_" + c)]
 print(json.dumps({"dec": dedupe(dec), "enc": dedupe(enc), "lp": dedupe(lp), "hevc10": int(bool(hevc10)), "vp9_10": int(bool(vp9_10)),
@@ -386,10 +489,9 @@ print(json.dumps({"dec": dedupe(dec), "enc": dedupe(enc), "lp": dedupe(lp), "hev
     GPU_HEVC10=$(printf '%s' "$parsed" | jpy "d['hevc10']"); GPU_VP9_10=$(printf '%s' "$parsed" | jpy "d['vp9_10']")
     GPU_REXT10=$(printf '%s' "$parsed" | jpy "d['rext10']"); GPU_REXT12=$(printf '%s' "$parsed" | jpy "d['rext12']")
     GPU_DRIVER=$(printf '%s' "$parsed" | jpy "d['driver']")
-    local note
-    while IFS= read -r note; do [ -n "$note" ] && warn "GPU: $note"; done < <(printf '%s' "$parsed" | jpy "'\n'.join(d['notes'])")
+    GPU_NOTES=$(printf '%s' "$parsed" | jpy "'\n'.join(d['notes'])")
     if [ -z "$GPU_DEC" ] && [ -z "$GPU_ENC" ]; then
-        GPU_NOTE="The $GPU_VENDOR GPU exposed no decoders or encoders to Jellyfin's ffmpeg${GPU_DRIVER:+ (driver: $GPU_DRIVER)}. Probe output: $(printf '%s' "$out" | tail -3 | tr '\n' ' ')"
+        GPU_NOTE="The GPU didn't offer any video decoders or encoders to Jellyfin's ffmpeg${GPU_DRIVER:+ (driver: $GPU_DRIVER)}. Test output: $(printf '%s' "$out" | tail -3 | tr '\n' ' ')"
         return 1
     fi
     case "$GPU_VENDOR" in
@@ -398,62 +500,95 @@ print(json.dumps({"dec": dedupe(dec), "enc": dedupe(enc), "lp": dedupe(lp), "hev
                 GPU_TONEMAP=$(printf '%s' "$parsed" | jpy "d['opencl']"); GPU_VPP=$(printf '%s' "$parsed" | jpy "d['vpp']") ;;
         amd)    GPU_ACCEL="vaapi"; GPU_TONEMAP=$(printf '%s' "$parsed" | jpy "d['opencl']") ;;
     esac
-    local tenbit=""
-    [ "$GPU_HEVC10" = 1 ] && tenbit+=", 10-bit HEVC"
-    [ "$GPU_VP9_10" = 1 ] && tenbit+=", 10-bit VP9"
-    [ "$GPU_REXT10" = 1 ] && tenbit+=", HEVC RExt 10-bit"
-    [ "$GPU_REXT12" = 1 ] && tenbit+=", HEVC RExt 12-bit"
-    ok "GPU probe finished. The throwaway container found:"
-    [ -n "$GPU_DRIVER" ] && echo "      driver:            $GPU_DRIVER"
-    echo "      hardware decode:   ${GPU_DEC:-none}${tenbit}"
-    echo "      hardware encode:   ${GPU_ENC:-none}${GPU_LP:+ (Intel low-power: $GPU_LP)}"
-    echo "      acceleration:      $GPU_ACCEL"
-    echo "      HDR tone mapping:  $(gpu_tonemap_summary)"
+    print_capabilities
+    local n
+    while IFS= read -r n; do
+        case "$n" in info:*) note "${n#info:}" ;; warn:*) warn "${n#warn:}" ;; esac
+    done <<<"$GPU_NOTES"
+    [ -n "$GPU_DRIVER" ] && detail "Driver: $GPU_DRIVER"
+    return 0
 }
-info "Probing the GPU"
+print_capabilities() {
+    ok "Test finished. Your GPU can:"
+    printf '      %-8s %s\n' "Decode" "$(decode_summary)"
+    printf '      %-8s %s\n' "Encode" "$(codec_names "$GPU_ENC")"
+    printf '      %-8s %s\n' "HDR" "$(gpu_tonemap_summary)"
+    say "Jellyfin will use: ${B}$(accel_name "$GPU_ACCEL")${N}"
+}
+step 3 "Testing what your GPU can do"
 probe_gpu || die "$GPU_NOTE Nothing was changed."
 
 # ── 4. GPU passthrough into the Jellyfin container ─────────────────────────
 # Intel / AMD: /dev/dri plus the groups that own the render and card nodes
 # (the official image runs Jellyfin as a non-root user that needs them; the
 # linuxserver image fixes group membership itself, the group_add is harmless).
-# NVIDIA: a GPU device reservation. The capabilities list includes "video",
-# which Docker turns into NVIDIA_DRIVER_CAPABILITIES; without it NVENC/NVDEC
-# are missing inside the container even though nvidia-smi works.
-RENDER_GID=""; VIDEO_GID=""
+# Everything comes from this host: the GIDs are the groups that own its own
+# render and card nodes, and each one is commented with the device it opens.
+# NVIDIA: "runtime: nvidia" plus NVIDIA_VISIBLE_DEVICES / NVIDIA_DRIVER_
+# CAPABILITIES=all when Docker has the nvidia runtime registered (TrueNAS does
+# once its NVIDIA driver is on); otherwise a GPU device reservation whose
+# capabilities include "video". Without "video" NVENC/NVDEC are missing
+# inside the container even though nvidia-smi works.
+RENDER_GID=""; VIDEO_GID=""; CARD_NODE=""; GID_NOTES=""
 if [ "$GPU_VENDOR" != nvidia ]; then
     RENDER_GID=$(stat -c '%g' "$GPU_RENDER")
     card_node=$(find "/sys/class/drm/${GPU_RENDER##*/}/device/drm" -maxdepth 1 -name 'card*' 2>/dev/null | head -1)
-    VIDEO_GID=$(stat -c '%g' "/dev/dri/${card_node##*/}" 2>/dev/null || echo "$RENDER_GID")
+    [ -n "$card_node" ] && [ -c "/dev/dri/${card_node##*/}" ] && CARD_NODE="/dev/dri/${card_node##*/}"
+    VIDEO_GID=$(stat -c '%g' "$CARD_NODE" 2>/dev/null || echo "$RENDER_GID")
+    if [ -n "$CARD_NODE" ] && [ "$VIDEO_GID" = "$RENDER_GID" ]; then
+        GID_NOTES="$RENDER_GID=Access to $GPU_RENDER and $CARD_NODE"
+    else
+        GID_NOTES="$RENDER_GID=Access to $GPU_RENDER"
+        [ -n "$CARD_NODE" ] && GID_NOTES+=",$VIDEO_GID=Access to $CARD_NODE"
+    fi
 fi
 GIDS="$RENDER_GID"; [ -n "$VIDEO_GID" ] && [ "$VIDEO_GID" != "$RENDER_GID" ] && GIDS+=",$VIDEO_GID"
+NV_RUNTIME=0
+[ "$GPU_VENDOR" = nvidia ] && docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"' && NV_RUNTIME=1
 
 manual_snippet() {
-    if [ "$GPU_VENDOR" = nvidia ]; then
+    if [ "$GPU_VENDOR" = nvidia ] && [ "$NV_RUNTIME" = 1 ]; then
         cat <<EOF
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu, compute, utility, video]
+        runtime: nvidia
+        environment:
+          - NVIDIA_VISIBLE_DEVICES=all
+          - NVIDIA_DRIVER_CAPABILITIES=all
 EOF
-        echo "    (docker run: --gpus 'all,\"capabilities=compute,utility,video\"')"
+        echo ""
+        detail "(Add the two NVIDIA_ lines to your existing environment: list rather than making a second one.)"
+        detail "Started with docker run instead? Use: --runtime nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all"
+    elif [ "$GPU_VENDOR" = nvidia ]; then
+        cat <<EOF
+        deploy:
+          resources:
+            reservations:
+              devices:
+                - driver: nvidia
+                  count: all
+                  capabilities: [gpu, compute, utility, video]
+EOF
+        echo ""
+        detail "Started with docker run instead? Use: --gpus 'all,\"capabilities=compute,utility,video\"'"
     else
-        echo "    devices:"
-        echo "      - /dev/dri:/dev/dri"
-        echo "    group_add:"
-        local g; IFS=, read -ra g <<<"$GIDS"; for x in "${g[@]}"; do echo "      - \"$x\""; done
-        echo "    (docker run: --device /dev/dri:/dev/dri$(for x in "${g[@]}"; do printf ' --group-add %s' "$x"; done))"
+        local g x n
+        echo "        group_add:"
+        IFS=, read -ra n <<<"$GID_NOTES"; for x in "${n[@]}"; do echo "          - \"${x%%=*}\"  # ${x#*=}"; done
+        echo "        devices:"
+        echo "          - /dev/dri:/dev/dri"
+        IFS=, read -ra g <<<"$GIDS"
+        echo ""
+        detail "Started with docker run instead? Use: --device /dev/dri:/dev/dri$(for x in "${g[@]}"; do printf ' --group-add %s' "$x"; done)"
     fi
 }
 manual_exit() {
     echo ""
     warn "$1"
-    echo "    Add this to the Jellyfin service and recreate the container:"
+    echo ""
+    say "To fix it, add this under the Jellyfin service in its compose file, then recreate the container:"
+    echo ""
     manual_snippet
-    echo "    Then re-run this script to set the transcoding options."
+    echo ""
+    say "Then run this script again to finish the setup."
     exit 1
 }
 
@@ -461,10 +596,11 @@ manual_exit() {
 # A careful text edit rather than a YAML round trip, so comments and layout
 # survive: it only appends keys or list items inside the service's block.
 patch_compose() {
-    MODE="$GPU_VENDOR" GIDS="$GIDS" python3 - "$@" <<'PY'
+    MODE="$GPU_VENDOR" GID_NOTES="$GID_NOTES" NV_RUNTIME="$NV_RUNTIME" python3 - "$@" <<'PY'
 import os, re, sys
 path, svc, out = sys.argv[1:4]
-mode, gids = os.environ["MODE"], [g for g in os.environ["GIDS"].split(",") if g]
+mode = os.environ["MODE"]
+gid_notes = [x.split("=", 1) for x in os.environ["GID_NOTES"].split(",") if x]
 lines = open(path).read().split("\n")
 def fail(msg): print(msg, file=sys.stderr); sys.exit(2)
 ind = lambda l: len(l) - len(l.lstrip(" "))
@@ -519,7 +655,43 @@ def ensure_list(key, wanted, present):
         if add: inserts.append((last, [" " * iind + "- " + a for a in add]))
     else:
         tail.extend([" " * child + key + ":"] + [" " * (child + step) + "- " + a for a in wanted])
-if mode == "nvidia":
+def ensure_env(wanted):
+    """wanted: {NAME: value}. Works with a list (- NAME=value) or a mapping (NAME: value)."""
+    if "environment" not in keys:
+        tail.extend([" " * child + "environment:"] + [" " * (child + step) + f"- {k}={v}" for k, v in wanted.items()])
+        return
+    i, rest = keys["environment"]
+    if rest and not rest.startswith("#"): fail("'environment:' is written inline; edit it by hand")
+    have, last, item_ind, style = {}, i, None, None
+    for j in range(i + 1, end):
+        l = lines[j]
+        if not sig(l): continue
+        st = l.strip()
+        if ind(l) < child or (ind(l) == child and not st.startswith("-")): break
+        item_ind = ind(l) if item_ind is None else item_ind
+        st = re.sub(r"\s+#.*$", "", st)
+        if st.startswith("-"):
+            style = "list"; kv = st[1:].strip().strip("\"'").split("=", 1)
+        else:
+            style = "map"; kv = [x.strip().strip("\"'") for x in st.split(":", 1)]
+        have[kv[0]] = kv[1] if len(kv) > 1 else ""
+        last = j
+    item_ind = item_ind if item_ind is not None else child + step
+    add = []
+    for k, v in wanted.items():
+        if k not in have:
+            add.append(f"- {k}={v}" if style != "map" else f"{k}: {v}")
+        elif k == "NVIDIA_DRIVER_CAPABILITIES" and have[k] not in ("all",) and "video" not in have[k].split(","):
+            fail(f"NVIDIA_DRIVER_CAPABILITIES is set to '{have[k]}', which leaves out video encoding; change it to 'all' by hand")
+    if add: inserts.append((last, [" " * item_ind + a for a in add]))
+if mode == "nvidia" and os.environ["NV_RUNTIME"] == "1" and "deploy" not in keys:
+    if "runtime" in keys:
+        if keys["runtime"][1].split("#")[0].strip().strip("\"'") != "nvidia":
+            fail(f"the service already sets 'runtime: {keys['runtime'][1]}'; change it to nvidia by hand")
+    else:
+        tail.append(" " * child + "runtime: nvidia")
+    ensure_env({"NVIDIA_VISIBLE_DEVICES": "all", "NVIDIA_DRIVER_CAPABILITIES": "all"})
+elif mode == "nvidia":
     if "deploy" in keys:
         i, _ = keys["deploy"]
         text = "\n".join(lines[i:end])
@@ -530,8 +702,8 @@ if mode == "nvidia":
     tail.extend([s(0) + "deploy:", s(1) + "resources:", s(2) + "reservations:", s(3) + "devices:",
                  s(4) + "- driver: nvidia", s(4) + "  count: all", s(4) + "  capabilities: [gpu, compute, utility, video]"])
 else:
+    ensure_list("group_add", [f'"{g}"  # {note}' for g, note in gid_notes], lambda items, w: w.split("#")[0].strip().strip('"') in items)
     ensure_list("devices", ["/dev/dri:/dev/dri"], lambda items, w: any(re.match(r"/dev/dri(/|:|$)", x) for x in items))
-    ensure_list("group_add", [f'"{g}"' for g in gids], lambda items, w: w.strip('"') in items)
 if not inserts and not tail: sys.exit(1)
 # Inserting at the same spot puts the later insert first, so the new keys
 # (tail) go in before any items appended to an existing last key.
@@ -560,31 +732,47 @@ verify_in_container() {
         elif [ -n "$C_USER" ]; then user=(-u "$C_USER"); fi
         test_cmd="/usr/lib/jellyfin-ffmpeg/ffmpeg -v error -init_hw_device vaapi=va:$GPU_RENDER -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -"
     fi
+    JF_USER_ARGS=("${user[@]}")
     VERIFY_OUT=$(timeout 120 docker exec "${user[@]}" "$CONTAINER" sh -c "$test_cmd" 2>&1)
 }
+JF_USER_ARGS=()
+# The temporary test container skips the image's startup scripts, so add-ons
+# installed at startup (linuxserver's DOCKER_MODS, e.g. jellyfin-opencl-intel)
+# are missing there. OpenCL is therefore also checked in the real container.
+opencl_in_container() {
+    timeout 120 docker exec "${JF_USER_ARGS[@]}" "$CONTAINER" /usr/lib/jellyfin-ffmpeg/ffmpeg -v error \
+        -init_hw_device vaapi=va:"$GPU_RENDER" -init_hw_device opencl=ocl@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1
+}
 
-info "GPU passthrough into '$CONTAINER'"
+step 4 "Giving Jellyfin access to the GPU"
 if [ "$GPU_VENDOR" = nvidia ]; then HAS_GPU=$C_NVIDIA; else HAS_GPU=$C_DRI; fi
 if [ "$HAS_GPU" = 1 ]; then
-    ok "the container already has the GPU passed through"
+    ok "The container already has access to the GPU."
 else
-    echo "    The container does not have the $GPU_VENDOR GPU passed through yet."
-    [[ "$C_PROJECT" == ix-* ]] && manual_exit "'$CONTAINER' is a TrueNAS catalog app ($C_PROJECT); its compose file is managed by TrueNAS. Edit the app (Apps > Jellyfin > Edit > GPU Configuration), tick the GPU, save, and re-run this script."
-    [ -n "$C_PROJECT" ] || manual_exit "'$CONTAINER' was not started with Docker Compose, so there is no file to edit."
-    command -v docker >/dev/null && docker compose version >/dev/null 2>&1 || manual_exit "'docker compose' is not available on this host."
+    say "The Jellyfin container can't see the GPU yet."
+    if [[ "$C_PROJECT" == ix-* ]]; then
+        echo ""
+        warn "'$CONTAINER' is a TrueNAS catalog app, and TrueNAS manages its settings."
+        say "In the TrueNAS UI go to Apps > Jellyfin > Edit > GPU Configuration, select your GPU, save, then run this script again."
+        exit 1
+    fi
+    [ -n "$C_PROJECT" ] || manual_exit "'$CONTAINER' wasn't started with Docker Compose, so there's no compose file to update automatically."
+    [ "${#COMPOSE[@]}" -gt 0 ] || manual_exit "Docker Compose isn't installed on this host, so the container can't be recreated automatically."
     IFS=, read -ra COMPOSE_FILES <<<"$C_FILES"
     TARGET=""
     for f in "${COMPOSE_FILES[@]}"; do
         [ -f "$f" ] || continue
         grep -qE "^[[:space:]]+[\"']?${C_SERVICE}[\"']?:[[:space:]]*(#.*)?$" "$f" && { TARGET="$f"; break; }
     done
-    [ -n "$TARGET" ] || manual_exit "The compose file recorded for '$CONTAINER' (${C_FILES:-none}) is not on this host (a Portainer stack keeps it inside Portainer; edit the stack there)."
-    PATCHED="$WORK_DIR/compose.patched"
+    [ -n "$TARGET" ] || manual_exit "The compose file for '$CONTAINER' (${C_FILES:-not recorded}) isn't on this host. Portainer keeps its stacks inside Portainer: edit the stack there."
+    # Next to the real file, not in /tmp: Docker installed as a snap (Ubuntu)
+    # can't read the host's /tmp. Removed on exit.
+    PATCHED="$(dirname "$TARGET")/.$(basename "$TARGET").jellyfin-hw-transcoding.tmp"
     reason=$(patch_compose "$TARGET" "$C_SERVICE" "$PATCHED" 2>&1); rc=$?
     case $rc in
         0) ;;
-        1) PATCHED="" ;;   # already in the file: the container just was not recreated since
-        *) manual_exit "Could not edit $TARGET safely: $reason" ;;
+        1) rm -f "$PATCHED"; PATCHED="" ;;   # already in the file: the container just was not recreated since
+        *) manual_exit "The compose file couldn't be updated automatically ($reason)." ;;
     esac
     # compose_args <file to use in place of TARGET>
     compose_args() {
@@ -597,43 +785,51 @@ else
         if [ -n "$C_ENVFILES" ]; then IFS=, read -ra envf <<<"$C_ENVFILES"; for f in "${envf[@]}"; do [ -f "$f" ] && COMPOSE_ARGS+=(--env-file "$f"); done; fi
     }
     if [ -n "$PATCHED" ]; then
-        echo "    Proposed change to $TARGET:"
-        diff -u "$TARGET" "$PATCHED" | tail -n +3 | sed 's/^/      /'
+        say "These lines will be added to ${B}$TARGET${N}:"
+        echo ""
+        diff "$TARGET" "$PATCHED" | sed -n 's/^> //p' | sed "s/^/    ${G}+ /; s/\$/${N}/"
         compose_args "$PATCHED"
-        docker compose "${COMPOSE_ARGS[@]}" config -q 2>"$WORK_DIR/config.err" \
-            || manual_exit "The edited compose file does not validate: $(head -3 "$WORK_DIR/config.err" | tr '\n' ' ')"
+        "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" config -q 2>"$WORK_DIR/config.err" \
+            || manual_exit "The updated compose file didn't pass Docker Compose's check: $(head -3 "$WORK_DIR/config.err" | tr '\n' ' ')"
+        QUESTION="Add these lines and recreate the Jellyfin container? Jellyfin restarts, and anything playing will stop. A backup of the compose file is kept."
     else
-        echo "    $TARGET already has the passthrough; the container only needs recreating."
+        say "$TARGET already gives Jellyfin the GPU; the container just hasn't been recreated since."
+        QUESTION="Recreate the Jellyfin container now? Jellyfin restarts, and anything playing will stop."
     fi
-    confirm "Apply this and recreate '$CONTAINER' (Jellyfin restarts; playing streams stop)?" \
-        || manual_exit "Left unchanged at your request."
+    confirm "$QUESTION" || manual_exit "Okay, nothing was changed."
     if [ -n "$PATCHED" ]; then
         BACKUP="$TARGET.bak-$(date +%Y%m%d-%H%M%S)"
         cp -p "$TARGET" "$BACKUP"
         cat "$PATCHED" > "$TARGET"   # cat > keeps the file's owner and mode
-        ok "compose file updated (previous version: $BACKUP)"
+        ok "Compose file updated."
+        detail "Backup: $BACKUP"
     fi
     compose_args "$TARGET"
-    docker compose "${COMPOSE_ARGS[@]}" up -d --no-deps "$C_SERVICE" \
-        || { [ -n "${BACKUP:-}" ] && cat "$BACKUP" > "$TARGET"; die "docker compose up failed; ${BACKUP:+the compose file was restored from $BACKUP and }Jellyfin may need starting by hand: docker compose -p $C_PROJECT up -d $C_SERVICE"; }
+    say "Recreating the container..."
+    "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" up -d --no-deps "$C_SERVICE" >"$WORK_DIR/up.log" 2>&1 \
+        || { [ -n "${BACKUP:-}" ] && cat "$BACKUP" > "$TARGET"; cat "$WORK_DIR/up.log" >&2; die "Docker Compose couldn't recreate the container. ${BACKUP:+The compose file was put back as it was. }Start Jellyfin again with: ${COMPOSE[*]} -p $C_PROJECT up -d $C_SERVICE"; }
     # The container may have a new name if compose names it; find it by its labels.
     newname=$(docker ps --filter "label=com.docker.compose.project=$C_PROJECT" --filter "label=com.docker.compose.service=$C_SERVICE" --format '{{.Names}}' | head -1)
     [ -n "$newname" ] && CONTAINER="$newname"
     inspect_container
-    ok "'$CONTAINER' recreated with the GPU"
+    ok "Container recreated with access to the GPU."
 fi
 [ "$C_STATE" = running ] || { docker start "$CONTAINER" >/dev/null && inspect_container; }
-[ "$C_STATE" = running ] || die "'$CONTAINER' is not running ($C_STATE); start it and re-run."
+[ "$C_STATE" = running ] || die "'$CONTAINER' isn't running ($C_STATE). Start it, then run this script again."
 
 if verify_in_container; then
-    ok "Jellyfin's ffmpeg inside '$CONTAINER' can use the GPU"
+    ok "Checked from inside the container: Jellyfin can use the GPU."
 else
-    echo "    $(printf '%s' "$VERIFY_OUT" | tail -2 | tr '\n' ' ')"
+    detail "Error: $(printf '%s' "$VERIFY_OUT" | tail -2 | tr '\n' ' ')"
     if [ "$GPU_VENDOR" = nvidia ]; then
-        manual_exit "The GPU is passed through but NVENC/CUDA does not work inside '$CONTAINER'. Usually NVIDIA_DRIVER_CAPABILITIES lacks 'video' (set it to 'all' in the container's environment)."
+        manual_exit "The GPU is passed through, but NVENC doesn't work inside '$CONTAINER'. Usually the container is missing the 'video' capability: set NVIDIA_DRIVER_CAPABILITIES=all in its environment."
     else
-        manual_exit "The GPU is passed through but Jellyfin's user cannot open $GPU_RENDER inside '$CONTAINER' (group permissions; group_add needs GID(s) $GIDS)."
+        manual_exit "The GPU is passed through, but Jellyfin isn't allowed to open $GPU_RENDER inside '$CONTAINER'. It needs to be in the group(s) that own the device (GID $GIDS)."
     fi
+fi
+if [ "$GPU_VENDOR" != nvidia ] && [ "$GPU_TONEMAP" != 1 ] && opencl_in_container; then
+    GPU_TONEMAP=1
+    ok "OpenCL works inside the container, so full HDR tone mapping is available too."
 fi
 
 # ── 5. Transcoding settings ─────────────────────────────────────────────────
@@ -642,22 +838,28 @@ fi
 # image, /config in linuxserver's). The file is edited on the host through the
 # container's volume while Jellyfin is stopped (a running Jellyfin would
 # overwrite it), changing only the hardware fields.
-info "Jellyfin transcoding settings"
+step 5 "Updating Jellyfin's transcoding settings"
 CFG_IN=""
 for d in ${C_CFGDIR:+"$C_CFGDIR"} /config/config /config; do
     docker exec "$CONTAINER" test -f "$d/system.xml" 2>/dev/null && { CFG_IN="$d"; break; }
 done
 settings_by_hand() {
+    onoff() { [[ ",$GPU_ENC," == *,$1,* ]] && echo on || echo off; }
     echo ""
     warn "$1"
-    echo "    Set these in Jellyfin under Dashboard > Playback > Transcoding:"
-    echo "      Hardware acceleration: $GPU_ACCEL${GPU_RENDER:+ (device $GPU_RENDER)}"
-    echo "      Enable hardware decoding for: ${GPU_DEC:-none}"
-    echo "      Hardware encoding: $( [[ ",$GPU_ENC," == *,h264,* ]] && echo on || echo off ); HEVC: $( [[ ",$GPU_ENC," == *,hevc,* ]] && echo on || echo off ); AV1: $( [[ ",$GPU_ENC," == *,av1,* ]] && echo on || echo off )"
-    echo "      Tone mapping: $(gpu_tonemap_summary)"
+    echo ""
+    say "You can set these by hand in Jellyfin under Dashboard > Playback > Transcoding:"
+    printf '    %-26s %s\n' "Hardware acceleration" "$(accel_name "$GPU_ACCEL")"
+    [ -n "$GPU_RENDER" ] && printf '    %-26s %s\n' "Device" "$GPU_RENDER"
+    printf '    %-26s %s\n' "Hardware decoding" "$(decode_summary)"
+    printf '    %-26s %s\n' "Hardware encoding" "$(onoff h264)"
+    printf '    %-26s %s\n' "Allow HEVC encoding" "$(onoff hevc)"
+    printf '    %-26s %s\n' "Allow AV1 encoding" "$(onoff av1)"
+    [ "$GPU_VPP" = 1 ] && printf '    %-26s %s\n' "Enable VPP tone mapping" "on"
+    printf '    %-26s %s\n' "Enable tone mapping" "$([ "$GPU_TONEMAP" = 1 ] && echo on || echo off)"
     exit 1
 }
-[ -n "$CFG_IN" ] || settings_by_hand "Could not find Jellyfin's config directory (system.xml) inside '$CONTAINER'."
+[ -n "$CFG_IN" ] || settings_by_hand "Couldn't find Jellyfin's config folder inside '$CONTAINER'."
 # Host path of that directory, from the container's mounts (longest match).
 CFG_HOST=$(CFG_IN="$CFG_IN" python3 -c '
 import json, os, sys
@@ -670,9 +872,9 @@ for m in json.loads(sys.argv[1]):
 if best:
     print(best["src"].rstrip("/") + d[len(best["dst"].rstrip("/")):])' "$C_MOUNTS")
 [ -n "$CFG_HOST" ] && [ -f "$CFG_HOST/system.xml" ] \
-    || settings_by_hand "Jellyfin's config directory ($CFG_IN) is not on a volume this host can reach."
+    || settings_by_hand "Jellyfin's config folder ($CFG_IN) isn't on a volume this script can reach."
 ENC_FILE="$CFG_HOST/encoding.xml"
-echo "    Config file: $ENC_FILE"
+detail "Settings file: $ENC_FILE"
 
 # edit_encoding <in-file (may be missing)> <out-file> -> prints "now" and
 # "new" summaries; exit 1 when nothing would change.
@@ -711,13 +913,28 @@ def put(name, value):
         for v in value: ET.SubElement(el, "string").text = v
     else:
         el.text = ("true" if value else "false") if isinstance(value, bool) else value
-def summary():
-    return (f"acceleration={get('HardwareAccelerationType') or 'none'}, device={get('QsvDevice') or get('VaapiDevice') or '-'}, "
-            f"decode={get('HardwareDecodingCodecs') or '-'}, hw encode={get('EnableHardwareEncoding')}, HEVC encode={get('AllowHevcEncoding')}, "
-            f"AV1 encode={get('AllowAv1Encoding')}, tone mapping={get('EnableTonemapping')}, VPP tone mapping={get('EnableVppTonemapping')}")
+NAMES = {"h264": "H.264", "hevc": "HEVC", "mpeg2video": "MPEG-2", "vc1": "VC-1", "vp8": "VP8", "vp9": "VP9", "av1": "AV1"}
+ACCEL = {"qsv": "Intel Quick Sync (QSV)", "vaapi": "VA-API", "nvenc": "NVIDIA NVENC", "amf": "AMD AMF", "none": "None (software only)"}
+on = lambda n: (get(n) or "").lower() == "true"
+names = lambda xs: ", ".join(NAMES.get(x, x) for x in xs) or "Off"
+def rows():
+    acc = get("HardwareAccelerationType") or "none"
+    hw = acc != "none"
+    ten = [label for flag, label in (("EnableDecodingColorDepth10Hevc", "HEVC"), ("EnableDecodingColorDepth10Vp9", "VP9"),
+                                     ("EnableDecodingColorDepth10HevcRext", "HEVC RExt 10-bit"), ("EnableDecodingColorDepth12HevcRext", "HEVC RExt 12-bit")) if on(flag)]
+    enc = ["h264"] + [c for c, f in (("hevc", "AllowHevcEncoding"), ("av1", "AllowAv1Encoding")) if on(f)] if on("EnableHardwareEncoding") else []
+    lp = [c for c, f in (("h264", "EnableIntelLowPowerH264HwEncoder"), ("hevc", "EnableIntelLowPowerHevcHwEncoder")) if on(f)]
+    tm = [t for f, t in (("EnableTonemapping", "Full (OpenCL/CUDA)"), ("EnableVppTonemapping", "HDR10 via Intel driver")) if on(f)]
+    r = [("Hardware acceleration", ACCEL.get(acc, acc)),
+         ("Hardware decoding", names([c for c in (get("HardwareDecodingCodecs") or "").split(",") if c]) if hw else "Off"),
+         ("10-bit decoding", (", ".join(ten) or "Off") if hw else "Off"),
+         ("Hardware encoding", names(enc) if hw else "Off")]
+    if e["VENDOR"] == "intel": r.append(("Low-power encoding", names(lp) if hw else "Off"))
+    r.append(("HDR tone mapping", (" + ".join(tm) or "Off") if hw else "Off"))
+    return r
 e = os.environ
 dec = [c for c in e["DEC"].split(",") if c]; enc = [c for c in e["ENC"].split(",") if c]; lp = [c for c in e["LP"].split(",") if c]
-now = summary()
+now = rows()
 put("HardwareAccelerationType", e["ACCEL"])
 put("HardwareDecodingCodecs", dec)
 put("EnableDecodingColorDepth10Hevc", e["HEVC10"] == "1" and "hevc" in dec)
@@ -735,7 +952,8 @@ put("EnableIntelLowPowerH264HwEncoder", e["VENDOR"] == "intel" and "h264" in lp)
 put("EnableIntelLowPowerHevcHwEncoder", e["VENDOR"] == "intel" and "hevc" in lp)
 if e["VENDOR"] in ("intel", "amd"): put("VaapiDevice", e["RENDER"])
 if e["VENDOR"] == "intel": put("QsvDevice", e["RENDER"])
-print("Now:  " + now); print("New:  " + summary())
+for (label, before), (_, after) in zip(now, rows()):
+    print(f"{label}\t{before}\t{after}")
 if not changed: sys.exit(1)
 ET.indent(root, space="  ")
 ET.ElementTree(root).write(out, encoding="utf-8", xml_declaration=True)
@@ -744,15 +962,27 @@ PY
 
 NEW_ENC="$WORK_DIR/encoding.xml"
 plan=$(edit_encoding "$ENC_FILE" "$NEW_ENC" 2>"$WORK_DIR/enc.err"); rc=$?
-[ "$rc" -le 1 ] || settings_by_hand "Could not edit $ENC_FILE: $(cat "$WORK_DIR/enc.err")"
-printf '%s\n' "$plan" | sed 's/^/    /'
+[ "$rc" -le 1 ] || settings_by_hand "Jellyfin's settings file couldn't be read: $(cat "$WORK_DIR/enc.err")"
+CHANGED=0
+echo ""
+printf '    %s%-23s %-28s %s%s\n' "$D" "" "Now" "After" "$N"
+while IFS=$'\t' read -r label before after; do
+    if [ "$before" = "$after" ]; then
+        printf '    %-23s %s%s%s\n' "$label" "$D" "$after (no change)" "$N"
+    else
+        printf '    %-23s %-28s %s→ %s%s\n' "$label" "$before" "$B$G" "$after" "$N"
+    fi
+done <<<"$plan"
 if [ "$rc" = 1 ]; then
-    ok "Jellyfin already uses these settings; nothing to change"
+    echo ""
+    ok "Jellyfin is already set up this way, so nothing needs changing."
 else
-    confirm "Stop '$CONTAINER', write these settings and start it again (playing streams stop)?" \
-        || { echo "Left unchanged."; exit 0; }
+    confirm "Apply these settings? Jellyfin will be stopped for a few seconds while they're saved, and anything playing will stop. A backup of the old settings is kept." \
+        || { echo ""; say "Okay, nothing was changed."; exit 0; }
+    echo ""
     since=$(date +%s)
-    docker stop -t 60 "$CONTAINER" >/dev/null || die "Could not stop '$CONTAINER'."
+    say "Stopping Jellyfin..."
+    docker stop -t 60 "$CONTAINER" >/dev/null || die "Couldn't stop '$CONTAINER'. Nothing was changed."
     BACKUP=""
     if [ -f "$ENC_FILE" ]; then
         BACKUP="$ENC_FILE.bak-$(date +%Y%m%d-%H%M%S)"
@@ -762,39 +992,83 @@ else
         cp "$NEW_ENC" "$ENC_FILE"
         chown --reference="$CFG_HOST/system.xml" "$ENC_FILE"; chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
     fi
-    ok "settings written${BACKUP:+ (previous file: $BACKUP)}"
+    ok "Settings saved."
+    [ -n "$BACKUP" ] && detail "Backup of the old settings: $BACKUP"
+    say "Starting Jellyfin..."
     if ! docker start "$CONTAINER" >/dev/null; then
         [ -n "$BACKUP" ] && cat "$BACKUP" > "$ENC_FILE"
         docker start "$CONTAINER" >/dev/null
-        die "'$CONTAINER' did not start with the new settings; ${BACKUP:+the previous encoding.xml was restored and }the container was started again."
+        die "Jellyfin didn't start with the new settings, so ${BACKUP:+the old settings were put back and }it was started again."
     fi
+    CHANGED=1
     # Jellyfin logs "Startup complete" once it has loaded its configuration;
     # a file it could not read would be reset to defaults, so read it back.
-    wait_for "Jellyfin to start" 240 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q 'Startup complete'" \
-        || todo "Jellyfin did not log 'Startup complete' within 4 minutes; check 'docker logs $CONTAINER'."
+    wait_for "Jellyfin to finish starting" 240 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q 'Startup complete'" \
+        || todo "Jellyfin hasn't finished starting after 4 minutes. Check its log with: docker logs $CONTAINER"
     accel_now=$(python3 -c 'import sys, xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("HardwareAccelerationType") or "")' "$ENC_FILE" 2>/dev/null)
     if [ "$accel_now" = "$GPU_ACCEL" ]; then
-        ok "hardware transcoding set to $GPU_ACCEL (${GPU_NAME:-$GPU_VENDOR})"
-        echo "    (Dashboard > Playback > Transcoding shows it; reload the page if it was already open.)"
+        ok "Jellyfin is back up and using $(accel_name "$GPU_ACCEL")."
     else
-        todo "After the restart encoding.xml reads acceleration '${accel_now:-?}' instead of '$GPU_ACCEL'; set it in Dashboard > Playback > Transcoding."
+        todo "After restarting, Jellyfin's settings show '${accel_now:-unknown}' instead of '$GPU_ACCEL'. Set it in Dashboard > Playback > Transcoding."
     fi
-fi
-if [ "$GPU_TONEMAP" != 1 ] && [ "$GPU_VPP" != 1 ]; then
-    warn "No tone mapping is available on this GPU/driver, so HDR video is transcoded without it (colors look washed out on SDR screens)."
-elif [ "$GPU_TONEMAP" != 1 ]; then
-    echo "    HDR10 is tone mapped by the Intel driver (VPP). The image has no OpenCL runtime, so HLG and Dolby Vision content is transcoded without tone mapping."
 fi
 
 # ── Summary ─────────────────────────────────────────────────────────────────
+line="════════════════════════════════════════════════════════════════════"
 echo ""
-echo "═══════════════════════════════════════════════════════════════"
-echo " Jellyfin transcoding: $GPU_ACCEL on ${GPU_NAME:-$GPU_VENDOR}"
-echo "   decode [${GPU_DEC:-none}], encode [${GPU_ENC:-none}], HDR tone mapping $(gpu_tonemap_summary)"
-echo "═══════════════════════════════════════════════════════════════"
-if [ "${#TODO_LIST[@]}" -gt 0 ]; then
-    echo "  Finish by hand:"
-    for item in "${TODO_LIST[@]}"; do echo "   - $item"; done
+echo "  ${G}${line}${N}"
+if [ "$CHANGED" = 1 ]; then
+    echo "   ${B}All done! Jellyfin now uses your GPU for transcoding.${N}"
+else
+    echo "   ${B}All good! Jellyfin was already using your GPU for transcoding.${N}"
 fi
-echo "  Test it: play something and force a lower quality; Dashboard > Activity shows"
-echo "  the transcode, and the playback info overlay should say the codec is hardware."
+echo "  ${G}${line}${N}"
+printf '    %-9s %s\n' "GPU" "$GPU_PRETTY"
+printf '    %-9s %s\n' "Method" "$(accel_name "$GPU_ACCEL")"
+printf '    %-9s %s\n' "Decodes" "$(decode_summary)"
+printf '    %-9s %s\n' "Encodes" "$(codec_names "$GPU_ENC")"
+printf '    %-9s %s\n' "HDR" "$(gpu_tonemap_summary)"
+
+# Full HDR tone mapping needs OpenCL. linuxserver's image leaves Intel's
+# OpenCL runtime out and offers it as a mod (installed at container start).
+if [ "$GPU_VENDOR" = intel ] && [ "$GPU_TONEMAP" != 1 ]; then
+    echo ""
+    echo "  ${B}${Y}💡 Tip: get full HDR tone mapping${N}"
+    if [[ "$JELLYFIN_IMAGE" == *linuxserver/jellyfin* ]]; then
+        MOD="linuxserver/mods:jellyfin-opencl-intel"
+        if [[ "$C_MODS" == *jellyfin-opencl-intel* ]]; then
+            say "The jellyfin-opencl-intel mod is already set, but OpenCL still doesn't work in the container. The mod installs when the container starts: check 'docker logs $CONTAINER' for errors from it, then run this script again."
+        else
+            say "Right now only HDR10 videos are tone mapped (by Intel's driver). HLG and Dolby Vision videos will look washed out when transcoded for SDR screens. Intel's OpenCL runtime fixes that; linuxserver offers it as an add-on (a \"mod\")."
+            echo ""
+            if [ -n "$C_MODS" ]; then
+                say "Your container already uses DOCKER_MODS, so add it to the end, separated by a | :"
+                echo ""
+                echo "        ${B}- DOCKER_MODS=$C_MODS|$MOD${N}"
+            else
+                say "Add this line under ${B}environment:${N} in ${C_FILES:-the Jellyfin compose file}:"
+                echo ""
+                echo "        ${B}- DOCKER_MODS=$MOD${N}"
+            fi
+            echo ""
+            say "Then recreate the container (in Dockge: Update, or docker compose up -d) and run this script again. It'll find OpenCL and turn on full tone mapping."
+        fi
+    else
+        say "Only HDR10 videos are tone mapped right now. For HLG and Dolby Vision, Jellyfin needs Intel's OpenCL runtime, which this image ($JELLYFIN_IMAGE) doesn't include. The official jellyfin/jellyfin image has it built in."
+    fi
+elif [ "$GPU_TONEMAP" != 1 ] && [ "$GPU_VPP" != 1 ]; then
+    echo ""
+    warn "HDR tone mapping isn't available with this GPU and image, so HDR videos will look washed out when transcoded for SDR screens."
+fi
+
+if [ "${#TODO_LIST[@]}" -gt 0 ]; then
+    echo ""
+    echo "  ${B}${Y}Still to do by hand:${N}"
+    for item in "${TODO_LIST[@]}"; do _wrap "    • " "$item"; done
+fi
+echo ""
+echo "  ${B}Check that it works:${N}"
+say "1. Play a video in Jellyfin and choose a lower quality (for example 720p) in the player."
+say "2. Open Dashboard > Activity, or Playback Info in the player: it should say it's transcoding with hardware acceleration."
+detail "Your settings are in Dashboard > Playback > Transcoding (reload the page if it was already open)."
+echo ""
