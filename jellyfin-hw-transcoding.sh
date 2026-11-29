@@ -35,6 +35,10 @@
 # Safe to re-run. Nothing is changed without asking (unless --yes).
 # Set NO_COLOR=1 for plain output.
 #
+# Works on any Linux host that runs Jellyfin in Docker: TrueNAS SCALE,
+# Ubuntu, Debian, a Proxmox VM (with the GPU passed through) or a Proxmox
+# LXC (with /dev/dri passed in). Needs bash, python3 and Docker.
+#
 # Run as root on the Docker host (TrueNAS shell, or any Linux Docker host):
 #   sudo su -c "wget -O jellyfin-hw-transcoding.sh https://raw.githubusercontent.com/serversathome/ServersatHome/refs/heads/main/jellyfin-hw-transcoding.sh && bash jellyfin-hw-transcoding.sh"
 #
@@ -110,7 +114,8 @@ wait_for() {
 }
 
 WORK_DIR=$(mktemp -d)
-trap 'rm -rf "$WORK_DIR"' EXIT
+PATCHED=""
+trap 'rm -rf "$WORK_DIR"; [ -n "$PATCHED" ] && rm -f "$PATCHED"' EXIT
 
 # jpy '<python expression over d>' — evaluate against JSON on stdin.
 jpy() {
@@ -170,9 +175,17 @@ PY
 }
 # ── Pre-flight ──────────────────────────────────────────────────────────────
 [ "$(id -u)" -eq 0 ] || die "Run this script as root (sudo su)."
-command -v docker  >/dev/null 2>&1 || die "docker not found."
-command -v python3 >/dev/null 2>&1 || die "python3 not found."
-docker info >/dev/null 2>&1 || die "Cannot talk to the Docker daemon (on TrueNAS: enable the Apps service)."
+command -v docker  >/dev/null 2>&1 || die "Docker isn't installed on this machine. Run this script where Jellyfin's container runs (inside the VM or LXC on Proxmox)."
+command -v python3 >/dev/null 2>&1 || die "python3 isn't installed. Install it (Ubuntu/Debian/Proxmox: apt install python3) and run this script again."
+docker info >/dev/null 2>&1 || die "Docker isn't answering. Start it (Ubuntu/Debian: systemctl start docker; TrueNAS: enable the Apps service) and run this script again."
+# Docker Compose v2 (docker compose) or the older standalone docker-compose.
+COMPOSE=()
+if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
+elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose); fi
+# In an LXC container (common on Proxmox) /sys shows the host's GPU even when
+# /dev/dri has not been passed into the container.
+IN_LXC=0
+{ [ "$(systemd-detect-virt -c 2>/dev/null)" = lxc ] || grep -qa 'container=lxc' /proc/1/environ 2>/dev/null; } && IN_LXC=1
 
 # ── 1. The Jellyfin container ───────────────────────────────────────────────
 # Any container whose image repository is called "jellyfin" (tag and
@@ -280,7 +293,11 @@ detect_gpu() {
         esac
     done
     if [ "$GPU_VENDOR" != "none" ] && [ ! -c "$GPU_RENDER" ]; then
-        GPU_NOTE="render node $GPU_RENDER is not a character device; cannot pass it to Jellyfin"
+        if [ "$IN_LXC" = 1 ]; then
+            GPU_NOTE="This is an LXC container: the host has a ${GPU_VENDOR^^} GPU, but $GPU_RENDER hasn't been passed into this container. On Proxmox: select the LXC, then Resources > Add > Device Passthrough, add $GPU_RENDER (and /dev/dri/card0), restart the LXC and run this script again."
+        else
+            GPU_NOTE="The ${GPU_VENDOR^^} GPU is listed, but $GPU_RENDER doesn't exist on this machine, so Docker can't hand it to Jellyfin."
+        fi
         GPU_VENDOR="none"
     fi
     if [ "$GPU_VENDOR" != "none" ]; then
@@ -296,7 +313,7 @@ GPU_DISPLAYS=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | sed 's/^[0-9a-f:.
 if [ "$GPU_VENDOR" = none ]; then
     warn "No GPU that Jellyfin can use was found, so Jellyfin will keep transcoding on the CPU."
     if [ -n "$GPU_DISPLAYS" ] && ! printf '%s\n' "$GPU_DISPLAYS" | grep -viE '1234:1111|qemu|bochs|virtio|vmware|hyper-v|microsoft corporation|red hat' | grep -q .; then
-        say "This looks like a virtual machine whose real GPU hasn't been passed through. Pass the GPU to the VM (PCI passthrough), then run this script again."
+        say "This looks like a virtual machine whose real GPU hasn't been passed through. Pass the GPU to the VM (on Proxmox: Hardware > Add > PCI Device), then run this script again."
     elif [[ "$GPU_DRI_NODES" == *card* ]]; then
         say "There is a display device, but no video engine Jellyfin can use: its driver isn't loaded, or the GPU can't encode video."
     fi
@@ -740,7 +757,7 @@ else
         exit 1
     fi
     [ -n "$C_PROJECT" ] || manual_exit "'$CONTAINER' wasn't started with Docker Compose, so there's no compose file to update automatically."
-    docker compose version >/dev/null 2>&1 || manual_exit "'docker compose' isn't available on this host, so the container can't be recreated automatically."
+    [ "${#COMPOSE[@]}" -gt 0 ] || manual_exit "Docker Compose isn't installed on this host, so the container can't be recreated automatically."
     IFS=, read -ra COMPOSE_FILES <<<"$C_FILES"
     TARGET=""
     for f in "${COMPOSE_FILES[@]}"; do
@@ -748,11 +765,13 @@ else
         grep -qE "^[[:space:]]+[\"']?${C_SERVICE}[\"']?:[[:space:]]*(#.*)?$" "$f" && { TARGET="$f"; break; }
     done
     [ -n "$TARGET" ] || manual_exit "The compose file for '$CONTAINER' (${C_FILES:-not recorded}) isn't on this host. Portainer keeps its stacks inside Portainer: edit the stack there."
-    PATCHED="$WORK_DIR/compose.patched"
+    # Next to the real file, not in /tmp: Docker installed as a snap (Ubuntu)
+    # can't read the host's /tmp. Removed on exit.
+    PATCHED="$(dirname "$TARGET")/.$(basename "$TARGET").jellyfin-hw-transcoding.tmp"
     reason=$(patch_compose "$TARGET" "$C_SERVICE" "$PATCHED" 2>&1); rc=$?
     case $rc in
         0) ;;
-        1) PATCHED="" ;;   # already in the file: the container just was not recreated since
+        1) rm -f "$PATCHED"; PATCHED="" ;;   # already in the file: the container just was not recreated since
         *) manual_exit "The compose file couldn't be updated automatically ($reason)." ;;
     esac
     # compose_args <file to use in place of TARGET>
@@ -770,7 +789,7 @@ else
         echo ""
         diff "$TARGET" "$PATCHED" | sed -n 's/^> //p' | sed "s/^/    ${G}+ /; s/\$/${N}/"
         compose_args "$PATCHED"
-        docker compose "${COMPOSE_ARGS[@]}" config -q 2>"$WORK_DIR/config.err" \
+        "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" config -q 2>"$WORK_DIR/config.err" \
             || manual_exit "The updated compose file didn't pass Docker Compose's check: $(head -3 "$WORK_DIR/config.err" | tr '\n' ' ')"
         QUESTION="Add these lines and recreate the Jellyfin container? Jellyfin restarts, and anything playing will stop. A backup of the compose file is kept."
     else
@@ -787,8 +806,8 @@ else
     fi
     compose_args "$TARGET"
     say "Recreating the container..."
-    docker compose "${COMPOSE_ARGS[@]}" up -d --no-deps "$C_SERVICE" >"$WORK_DIR/up.log" 2>&1 \
-        || { [ -n "${BACKUP:-}" ] && cat "$BACKUP" > "$TARGET"; cat "$WORK_DIR/up.log" >&2; die "Docker Compose couldn't recreate the container. ${BACKUP:+The compose file was put back as it was. }Start Jellyfin again with: docker compose -p $C_PROJECT up -d $C_SERVICE"; }
+    "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" up -d --no-deps "$C_SERVICE" >"$WORK_DIR/up.log" 2>&1 \
+        || { [ -n "${BACKUP:-}" ] && cat "$BACKUP" > "$TARGET"; cat "$WORK_DIR/up.log" >&2; die "Docker Compose couldn't recreate the container. ${BACKUP:+The compose file was put back as it was. }Start Jellyfin again with: ${COMPOSE[*]} -p $C_PROJECT up -d $C_SERVICE"; }
     # The container may have a new name if compose names it; find it by its labels.
     newname=$(docker ps --filter "label=com.docker.compose.project=$C_PROJECT" --filter "label=com.docker.compose.service=$C_SERVICE" --format '{{.Names}}' | head -1)
     [ -n "$newname" ] && CONTAINER="$newname"
