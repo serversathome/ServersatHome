@@ -14,10 +14,12 @@
 #      was started with Docker Compose (Dockge, plain compose), it offers to
 #      add the passthrough to the compose file (a backup is kept) and
 #      recreates the container. Otherwise it prints exactly what to add.
-#   5. Signs in to Jellyfin (admin login or an API key) and sets
-#      Dashboard > Playback > Transcoding to exactly what the GPU can do:
-#      acceleration type, device, decode codecs, 10-bit, HEVC/AV1 encode,
-#      Intel low-power encoders and HDR tone mapping. Then reads it back.
+#   5. Sets Dashboard > Playback > Transcoding to exactly what the GPU can
+#      do (acceleration type, device, decode codecs, 10-bit, HEVC/AV1 encode,
+#      Intel low-power encoders, HDR tone mapping) by editing Jellyfin's
+#      encoding.xml while the container is briefly stopped. No Jellyfin
+#      login or API key needed; every other setting in the file is kept and
+#      a backup is left next to it.
 #
 # Safe to re-run. Nothing is changed without asking (unless --yes).
 #
@@ -26,12 +28,7 @@
 #
 # Options:
 #   --container NAME   the Jellyfin container (asked if there are several)
-#   --url URL          Jellyfin's URL from this host (default: found from the
-#                      container's published port)
-#   --yes              answer yes to every question (non-interactive; needs
-#                      JELLYFIN_API_KEY, or JELLYFIN_USER and JELLYFIN_PASS)
-# Environment: JELLYFIN_API_KEY, or JELLYFIN_USER + JELLYFIN_PASS, skip the
-# sign-in questions.
+#   --yes              answer yes to every question (non-interactive)
 # ============================================================================
 
 # shellcheck disable=SC2015
@@ -45,21 +42,18 @@ die()  { echo "❌ $*" >&2; exit 1; }
 declare -a TODO_LIST=()
 todo() { TODO_LIST+=("$*"); warn "$*"; }
 
-usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 
-CONTAINER=""; JELLYFIN_URL=""; ASSUME_YES=0
+CONTAINER=""; ASSUME_YES=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --container) CONTAINER="${2:-}"; shift 2 ;;
         --container=*) CONTAINER="${1#*=}"; shift ;;
-        --url) JELLYFIN_URL="${2:-}"; shift 2 ;;
-        --url=*) JELLYFIN_URL="${1#*=}"; shift ;;
         -y|--yes) ASSUME_YES=1; shift ;;
         -h|--help) usage ;;
         *) die "Unknown option '$1' (see --help)." ;;
     esac
 done
-JELLYFIN_URL="${JELLYFIN_URL%/}"
 
 # confirm <question>  -> 0 for yes
 confirm() {
@@ -82,39 +76,8 @@ wait_for() {
     return 0
 }
 
-# http <method> <url> [body] [extra curl args...] — body on stdout, status in
-# a file (survives $(...)), read with http_code / http_ok.
-HTTP_STATUS_FILE=$(mktemp); HTTP_BODY_FILE=$(mktemp); HTTP_ERR_FILE=$(mktemp)
 WORK_DIR=$(mktemp -d)
-JELLYFIN_TOKEN=""; JF_SESSION=0
-cleanup() {
-    # A session made from a username/password is signed out again; an API key is left alone.
-    if [ "$JF_SESSION" = 1 ] && [ -n "$JELLYFIN_TOKEN" ]; then jf_api POST /Sessions/Logout >/dev/null 2>&1; fi
-    rm -rf "$HTTP_STATUS_FILE" "$HTTP_BODY_FILE" "$HTTP_ERR_FILE" "$WORK_DIR"
-}
-trap cleanup EXIT
-http() {
-    local method="$1" url="$2" body="${3-}"
-    shift $(( $# < 3 ? $# : 3 ))
-    local out
-    : > "$HTTP_ERR_FILE"
-    if [ -n "$body" ]; then
-        printf '%s' "$body" > "$HTTP_BODY_FILE"
-        out=$(curl -sS -m 60 -X "$method" "$url" --data-binary "@$HTTP_BODY_FILE" "$@" -w $'\n%{http_code}' 2>"$HTTP_ERR_FILE")
-    else
-        out=$(curl -sS -m 60 -X "$method" "$url" "$@" -w $'\n%{http_code}' 2>"$HTTP_ERR_FILE")
-    fi
-    printf '%s' "${out##*$'\n'}" > "$HTTP_STATUS_FILE"
-    printf '%s' "${out%$'\n'*}"
-}
-http_code() {
-    local code err
-    code=$(cat "$HTTP_STATUS_FILE" 2>/dev/null)
-    if [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]; then printf '%s' "$code"; return; fi
-    err=$(tr -d '\r' < "$HTTP_ERR_FILE" 2>/dev/null | grep -v '^$' | head -1 | cut -c1-160)
-    printf 'no response: %s' "${err:-curl produced no output}"
-}
-http_ok() { [[ "$(cat "$HTTP_STATUS_FILE" 2>/dev/null)" =~ ^2[0-9][0-9]$ ]]; }
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 # jpy '<python expression over d>' — evaluate against JSON on stdin.
 jpy() {
@@ -132,20 +95,10 @@ if r is None:
     sys.exit(0)
 print(r if not isinstance(r, (dict, list)) else json.dumps(r))' "$1"
 }
-jbuild() { python3 -c 'import json, os, sys; print(json.dumps(eval(sys.argv[1])))' "$1"; }
-
-JF_AUTH='MediaBrowser Client="jellyfin-hw-transcoding", Device="docker-host", DeviceId="jellyfin-hw-transcoding-script", Version="1.0.0"'
-jf_api() {  # jf_api <method> <path> [json] [extra curl args]
-    local method="$1" path="$2" body="${3-}"; shift $(( $# < 3 ? $# : 3 ))
-    local auth="$JF_AUTH"; [ -n "$JELLYFIN_TOKEN" ] && auth="$JF_AUTH, Token=\"$JELLYFIN_TOKEN\""
-    http "$method" "$JELLYFIN_URL$path" "$body" -H "Authorization: $auth" -H 'Content-Type: application/json' "$@"
-}
-
 # ── Pre-flight ──────────────────────────────────────────────────────────────
 [ "$(id -u)" -eq 0 ] || die "Run this script as root (sudo su)."
 command -v docker  >/dev/null 2>&1 || die "docker not found."
 command -v python3 >/dev/null 2>&1 || die "python3 not found."
-command -v curl    >/dev/null 2>&1 || die "curl not found."
 docker info >/dev/null 2>&1 || die "Cannot talk to the Docker daemon (on TrueNAS: enable the Apps service)."
 
 # ── 1. The Jellyfin container ───────────────────────────────────────────────
@@ -200,18 +153,7 @@ for r in h.get("DeviceRequests") or []:
     caps = [x for group in (r.get("Capabilities") or []) for x in group]
     if r.get("Driver") == "nvidia" or "gpu" in caps:
         nvidia = True; nv_caps += caps
-url = ""
-if h.get("NetworkMode") == "host":
-    url = "http://localhost:8096"
-else:
-    for b in (ns.get("Ports") or {}).get("8096/tcp") or []:
-        ip = b.get("HostIp") or ""
-        url = "http://" + ("localhost" if ip in ("", "0.0.0.0", "::") else ("[" + ip + "]" if ":" in ip else ip)) + ":" + b["HostPort"]
-        break
-    if not url:
-        for n in (ns.get("Networks") or {}).values():
-            if n.get("IPAddress"):
-                url = "http://" + n["IPAddress"] + ":8096"; break
+mounts = [{"src": m.get("Source", ""), "dst": m.get("Destination", "")} for m in (c.get("Mounts") or [])]
 out = {
     "C_IMAGE": cfg.get("Image", ""), "C_STATE": (c.get("State") or {}).get("Status", ""),
     "C_DRI": int(dri), "C_NVIDIA": int(nvidia),
@@ -221,7 +163,7 @@ out = {
     "C_WORKDIR": labels.get("com.docker.compose.project.working_dir", ""),
     "C_FILES": labels.get("com.docker.compose.project.config_files", ""),
     "C_ENVFILES": labels.get("com.docker.compose.project.environment_file", ""),
-    "C_URL": url,
+    "C_CFGDIR": env.get("JELLYFIN_CONFIG_DIR", ""), "C_MOUNTS": json.dumps(mounts),
 }
 for k, v in out.items():
     print(k + "=" + shlex.quote(str(v)))')
@@ -694,115 +636,148 @@ else
     fi
 fi
 
-# ── 5. Sign in to Jellyfin ──────────────────────────────────────────────────
-info "Signing in to Jellyfin"
-jf_up() { curl -fs -m 5 "$1/System/Info/Public" -o /dev/null; }
-if [ -z "$JELLYFIN_URL" ]; then
-    JELLYFIN_URL="$C_URL"
-    [ -n "$JELLYFIN_URL" ] && wait_for "Jellyfin at $JELLYFIN_URL" 180 jf_up "$JELLYFIN_URL" || JELLYFIN_URL=""
-    if [ -z "$JELLYFIN_URL" ]; then
-        [ "$ASSUME_YES" = 1 ] && die "Could not reach Jellyfin from this host; pass --url."
-        while :; do
-            read -rp "Jellyfin URL from this host (e.g. http://localhost:8096): " JELLYFIN_URL
-            JELLYFIN_URL="${JELLYFIN_URL%/}"; jf_up "$JELLYFIN_URL" && break
-            echo "    No Jellyfin answers at $JELLYFIN_URL/System/Info/Public."
-        done
-    fi
-else
-    wait_for "Jellyfin at $JELLYFIN_URL" 180 jf_up "$JELLYFIN_URL" || die "No Jellyfin answers at $JELLYFIN_URL."
-fi
-pub=$(http GET "$JELLYFIN_URL/System/Info/Public")
-echo "    $JELLYFIN_URL: $(printf '%s' "$pub" | jpy "d.get('ServerName','Jellyfin') + ' ' + d.get('Version','')")"
-[ "$(printf '%s' "$pub" | jpy "d.get('StartupWizardCompleted')")" = "False" ] \
-    && die "Jellyfin's setup wizard has not been completed yet; finish it at $JELLYFIN_URL and re-run."
-
-jf_login() {  # uses JELLYFIN_USER / JELLYFIN_PASS
-    local res
-    res=$(JELLYFIN_TOKEN="" jf_api POST /Users/AuthenticateByName "$(jbuild '{"Username": os.environ["JELLYFIN_USER"], "Pw": os.environ["JELLYFIN_PASS"]}')")
-    http_ok || { warn "Sign-in failed (HTTP $(http_code))."; return 1; }
-    [ "$(printf '%s' "$res" | jpy "d['User']['Policy']['IsAdministrator']")" = True ] \
-        || { warn "$JELLYFIN_USER is not a Jellyfin administrator."; return 1; }
-    JELLYFIN_TOKEN=$(printf '%s' "$res" | jpy "d['AccessToken']"); JF_SESSION=1
-}
-jf_check_key() {
-    JELLYFIN_TOKEN="$JELLYFIN_API_KEY"
-    jf_api GET /System/Configuration/encoding >/dev/null
-    http_ok || { warn "That API key was refused (HTTP $(http_code))."; JELLYFIN_TOKEN=""; return 1; }
-}
-export JELLYFIN_USER="${JELLYFIN_USER:-}" JELLYFIN_PASS="${JELLYFIN_PASS:-}"
-JELLYFIN_API_KEY="${JELLYFIN_API_KEY:-}"
-if [ -n "$JELLYFIN_API_KEY" ]; then jf_check_key || die "JELLYFIN_API_KEY was refused."
-elif [ -n "$JELLYFIN_USER" ] && [ -n "$JELLYFIN_PASS" ]; then jf_login || die "Could not sign in as $JELLYFIN_USER."
-else
-    [ "$ASSUME_YES" = 1 ] && die "--yes needs JELLYFIN_API_KEY, or JELLYFIN_USER and JELLYFIN_PASS, in the environment."
-    while [ -z "$JELLYFIN_TOKEN" ]; do
-        echo "  1) Admin username and password"
-        echo "  2) API key (Jellyfin: Dashboard > API Keys > +)"
-        read -rp "How should the script sign in? [1]: " how
-        if [ "${how:-1}" = 2 ]; then
-            read -rsp "  API key: " JELLYFIN_API_KEY; echo
-            jf_check_key || true
-        else
-            read -rp "  Username: " JELLYFIN_USER
-            read -rsp "  Password: " JELLYFIN_PASS; echo
-            export JELLYFIN_USER JELLYFIN_PASS
-            jf_login || true
-        fi
-    done
-fi
-ok "signed in"
-
-# ── 6. Transcoding settings ─────────────────────────────────────────────────
-# Jellyfin keeps the whole encoding configuration as one object: read it,
-# change only the hardware fields, write it back, read it back.
+# ── 5. Transcoding settings ─────────────────────────────────────────────────
+# Dashboard > Playback > Transcoding is stored in encoding.xml in Jellyfin's
+# config directory ($JELLYFIN_CONFIG_DIR: /config/config in the official
+# image, /config in linuxserver's). The file is edited on the host through the
+# container's volume while Jellyfin is stopped (a running Jellyfin would
+# overwrite it), changing only the hardware fields.
 info "Jellyfin transcoding settings"
-cfg=$(jf_api GET /System/Configuration/encoding)
-http_ok || die "Could not read the encoding settings (HTTP $(http_code))."
-body=$(printf '%s' "$cfg" | ACCEL="$GPU_ACCEL" VENDOR="$GPU_VENDOR" RENDER="$GPU_RENDER" DEC="$GPU_DEC" ENC="$GPU_ENC" LP="$GPU_LP" \
-    HEVC10="$GPU_HEVC10" VP9_10="$GPU_VP9_10" REXT10="$GPU_REXT10" REXT12="$GPU_REXT12" TONEMAP="$GPU_TONEMAP" VPP="$GPU_VPP" python3 -c '
+CFG_IN=""
+for d in ${C_CFGDIR:+"$C_CFGDIR"} /config/config /config; do
+    docker exec "$CONTAINER" test -f "$d/system.xml" 2>/dev/null && { CFG_IN="$d"; break; }
+done
+settings_by_hand() {
+    echo ""
+    warn "$1"
+    echo "    Set these in Jellyfin under Dashboard > Playback > Transcoding:"
+    echo "      Hardware acceleration: $GPU_ACCEL${GPU_RENDER:+ (device $GPU_RENDER)}"
+    echo "      Enable hardware decoding for: ${GPU_DEC:-none}"
+    echo "      Hardware encoding: $( [[ ",$GPU_ENC," == *,h264,* ]] && echo on || echo off ); HEVC: $( [[ ",$GPU_ENC," == *,hevc,* ]] && echo on || echo off ); AV1: $( [[ ",$GPU_ENC," == *,av1,* ]] && echo on || echo off )"
+    echo "      Tone mapping: $(gpu_tonemap_summary)"
+    exit 1
+}
+[ -n "$CFG_IN" ] || settings_by_hand "Could not find Jellyfin's config directory (system.xml) inside '$CONTAINER'."
+# Host path of that directory, from the container's mounts (longest match).
+CFG_HOST=$(CFG_IN="$CFG_IN" python3 -c '
 import json, os, sys
-d = json.load(sys.stdin)
+d = os.environ["CFG_IN"].rstrip("/")
+best = None
+for m in json.loads(sys.argv[1]):
+    dst = m["dst"].rstrip("/")
+    if m["src"] and (d == dst or d.startswith(dst + "/")) and (best is None or len(dst) > len(best["dst"].rstrip("/"))):
+        best = m
+if best:
+    print(best["src"].rstrip("/") + d[len(best["dst"].rstrip("/")):])' "$C_MOUNTS")
+[ -n "$CFG_HOST" ] && [ -f "$CFG_HOST/system.xml" ] \
+    || settings_by_hand "Jellyfin's config directory ($CFG_IN) is not on a volume this host can reach."
+ENC_FILE="$CFG_HOST/encoding.xml"
+echo "    Config file: $ENC_FILE"
+
+# edit_encoding <in-file (may be missing)> <out-file> -> prints "now" and
+# "new" summaries; exit 1 when nothing would change.
+edit_encoding() {
+    ACCEL="$GPU_ACCEL" VENDOR="$GPU_VENDOR" RENDER="$GPU_RENDER" DEC="$GPU_DEC" ENC="$GPU_ENC" LP="$GPU_LP" \
+    HEVC10="$GPU_HEVC10" VP9_10="$GPU_VP9_10" REXT10="$GPU_REXT10" REXT12="$GPU_REXT12" TONEMAP="$GPU_TONEMAP" VPP="$GPU_VPP" \
+    python3 - "$@" <<'PY'
+import os, sys, xml.etree.ElementTree as ET
+src, out = sys.argv[1:3]
+XSI, XSD = "http://www.w3.org/2001/XMLSchema-instance", "http://www.w3.org/2001/XMLSchema"
+ET.register_namespace("xsi", XSI); ET.register_namespace("xsd", XSD)
+if os.path.exists(src) and os.path.getsize(src) > 0:
+    try:
+        root = ET.parse(src).getroot()
+    except ET.ParseError as ex:
+        print(f"{src} is not valid XML ({ex})", file=sys.stderr); sys.exit(2)
+    if root.tag != "EncodingOptions":
+        print(f"{src} has root <{root.tag}>, not <EncodingOptions>", file=sys.stderr); sys.exit(2)
+else:
+    root = ET.Element("EncodingOptions")
+def get(name):
+    el = root.find(name)
+    if el is None: return None
+    if len(el): return ",".join(c.text or "" for c in el)
+    return el.text
+changed = []
+def put(name, value):
+    text = ",".join(value) if isinstance(value, list) else (("true" if value else "false") if isinstance(value, bool) else value)
+    if (get(name) or "") == text and (root.find(name) is not None): return
+    changed.append(name)
+    el = root.find(name)
+    if el is None: el = ET.SubElement(root, name)
+    for c in list(el): el.remove(c)
+    if isinstance(value, list):
+        el.text = None
+        for v in value: ET.SubElement(el, "string").text = v
+    else:
+        el.text = ("true" if value else "false") if isinstance(value, bool) else value
+def summary():
+    return (f"acceleration={get('HardwareAccelerationType') or 'none'}, device={get('QsvDevice') or get('VaapiDevice') or '-'}, "
+            f"decode={get('HardwareDecodingCodecs') or '-'}, hw encode={get('EnableHardwareEncoding')}, HEVC encode={get('AllowHevcEncoding')}, "
+            f"AV1 encode={get('AllowAv1Encoding')}, tone mapping={get('EnableTonemapping')}, VPP tone mapping={get('EnableVppTonemapping')}")
 e = os.environ
 dec = [c for c in e["DEC"].split(",") if c]; enc = [c for c in e["ENC"].split(",") if c]; lp = [c for c in e["LP"].split(",") if c]
-d["HardwareAccelerationType"] = e["ACCEL"]
-d["HardwareDecodingCodecs"] = dec
-d["EnableDecodingColorDepth10Hevc"] = e["HEVC10"] == "1" and "hevc" in dec
-d["EnableDecodingColorDepth10Vp9"] = e["VP9_10"] == "1" and "vp9" in dec
-d["EnableDecodingColorDepth10HevcRext"] = e["REXT10"] == "1"
-d["EnableDecodingColorDepth12HevcRext"] = e["REXT12"] == "1"
-d["EnableHardwareEncoding"] = "h264" in enc
-d["AllowHevcEncoding"] = "hevc" in enc
-d["AllowAv1Encoding"] = "av1" in enc
-d["EnableTonemapping"] = e["TONEMAP"] == "1"
-d["EnableVppTonemapping"] = e["VENDOR"] == "intel" and e["VPP"] == "1"
-d["PreferSystemNativeHwDecoder"] = True
-d["EnableEnhancedNvdecDecoder"] = e["VENDOR"] == "nvidia"
-d["EnableIntelLowPowerH264HwEncoder"] = e["VENDOR"] == "intel" and "h264" in lp
-d["EnableIntelLowPowerHevcHwEncoder"] = e["VENDOR"] == "intel" and "hevc" in lp
-if e["VENDOR"] in ("intel", "amd"):
-    d["VaapiDevice"] = e["RENDER"]
-if e["VENDOR"] == "intel":
-    d["QsvDevice"] = e["RENDER"]
-print(json.dumps(d))')
-[ -n "$body" ] || die "Could not build the encoding settings from what the server returned."
-summarize() { jpy "f\"acceleration={d.get('HardwareAccelerationType')}, device={d.get('QsvDevice') or d.get('VaapiDevice') or '-'}, decode={','.join(d.get('HardwareDecodingCodecs') or []) or '-'}, hw encode={d.get('EnableHardwareEncoding')}, HEVC encode={d.get('AllowHevcEncoding')}, AV1 encode={d.get('AllowAv1Encoding')}, tone mapping={d.get('EnableTonemapping')}, VPP tone mapping={d.get('EnableVppTonemapping')}\""; }
-echo "    Now:  $(printf '%s' "$cfg" | summarize)"
-echo "    New:  $(printf '%s' "$body" | summarize)"
-if [ "$(printf '%s' "$cfg" | summarize)" = "$(printf '%s' "$body" | summarize)" ]; then
+now = summary()
+put("HardwareAccelerationType", e["ACCEL"])
+put("HardwareDecodingCodecs", dec)
+put("EnableDecodingColorDepth10Hevc", e["HEVC10"] == "1" and "hevc" in dec)
+put("EnableDecodingColorDepth10Vp9", e["VP9_10"] == "1" and "vp9" in dec)
+put("EnableDecodingColorDepth10HevcRext", e["REXT10"] == "1")
+put("EnableDecodingColorDepth12HevcRext", e["REXT12"] == "1")
+put("EnableHardwareEncoding", "h264" in enc)
+put("AllowHevcEncoding", "hevc" in enc)
+put("AllowAv1Encoding", "av1" in enc)
+put("EnableTonemapping", e["TONEMAP"] == "1")
+put("EnableVppTonemapping", e["VENDOR"] == "intel" and e["VPP"] == "1")
+put("PreferSystemNativeHwDecoder", True)
+put("EnableEnhancedNvdecDecoder", e["VENDOR"] == "nvidia")
+put("EnableIntelLowPowerH264HwEncoder", e["VENDOR"] == "intel" and "h264" in lp)
+put("EnableIntelLowPowerHevcHwEncoder", e["VENDOR"] == "intel" and "hevc" in lp)
+if e["VENDOR"] in ("intel", "amd"): put("VaapiDevice", e["RENDER"])
+if e["VENDOR"] == "intel": put("QsvDevice", e["RENDER"])
+print("Now:  " + now); print("New:  " + summary())
+if not changed: sys.exit(1)
+ET.indent(root, space="  ")
+ET.ElementTree(root).write(out, encoding="utf-8", xml_declaration=True)
+PY
+}
+
+NEW_ENC="$WORK_DIR/encoding.xml"
+plan=$(edit_encoding "$ENC_FILE" "$NEW_ENC" 2>"$WORK_DIR/enc.err"); rc=$?
+[ "$rc" -le 1 ] || settings_by_hand "Could not edit $ENC_FILE: $(cat "$WORK_DIR/enc.err")"
+printf '%s\n' "$plan" | sed 's/^/    /'
+if [ "$rc" = 1 ]; then
     ok "Jellyfin already uses these settings; nothing to change"
 else
-    confirm "Apply the new transcoding settings?" || { echo "Left unchanged."; exit 0; }
-    jf_api POST /System/Configuration/encoding "$body" >/dev/null
-    http_ok || die "Saving the encoding settings returned HTTP $(http_code); set $GPU_ACCEL in Dashboard > Playback > Transcoding."
-    # The server answers 204 before anything is checked; the read back is the proof.
-    readback=$(jf_api GET /System/Configuration/encoding)
-    accel_now=$(printf '%s' "$readback" | jpy "d.get('HardwareAccelerationType')")
+    confirm "Stop '$CONTAINER', write these settings and start it again (playing streams stop)?" \
+        || { echo "Left unchanged."; exit 0; }
+    since=$(date +%s)
+    docker stop -t 60 "$CONTAINER" >/dev/null || die "Could not stop '$CONTAINER'."
+    BACKUP=""
+    if [ -f "$ENC_FILE" ]; then
+        BACKUP="$ENC_FILE.bak-$(date +%Y%m%d-%H%M%S)"
+        cp -p "$ENC_FILE" "$BACKUP"
+        cat "$NEW_ENC" > "$ENC_FILE"          # cat > keeps the file's owner and mode
+    else
+        cp "$NEW_ENC" "$ENC_FILE"
+        chown --reference="$CFG_HOST/system.xml" "$ENC_FILE"; chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
+    fi
+    ok "settings written${BACKUP:+ (previous file: $BACKUP)}"
+    if ! docker start "$CONTAINER" >/dev/null; then
+        [ -n "$BACKUP" ] && cat "$BACKUP" > "$ENC_FILE"
+        docker start "$CONTAINER" >/dev/null
+        die "'$CONTAINER' did not start with the new settings; ${BACKUP:+the previous encoding.xml was restored and }the container was started again."
+    fi
+    # Jellyfin logs "Startup complete" once it has loaded its configuration;
+    # a file it could not read would be reset to defaults, so read it back.
+    wait_for "Jellyfin to start" 240 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q 'Startup complete'" \
+        || todo "Jellyfin did not log 'Startup complete' within 4 minutes; check 'docker logs $CONTAINER'."
+    accel_now=$(python3 -c 'import sys, xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("HardwareAccelerationType") or "")' "$ENC_FILE" 2>/dev/null)
     if [ "$accel_now" = "$GPU_ACCEL" ]; then
         ok "hardware transcoding set to $GPU_ACCEL (${GPU_NAME:-$GPU_VENDOR})"
-        echo "    Jellyfin reports: $(printf '%s' "$readback" | summarize)"
-        echo "    (Dashboard > Playback > Transcoding; reload the page if it was already open.)"
+        echo "    (Dashboard > Playback > Transcoding shows it; reload the page if it was already open.)"
     else
-        todo "Jellyfin accepted the settings but reads back acceleration '${accel_now:-?}' instead of '$GPU_ACCEL'; set it in Dashboard > Playback > Transcoding."
+        todo "After the restart encoding.xml reads acceleration '${accel_now:-?}' instead of '$GPU_ACCEL'; set it in Dashboard > Playback > Transcoding."
     fi
 fi
 if [ "$GPU_TONEMAP" != 1 ] && [ "$GPU_VPP" != 1 ]; then
