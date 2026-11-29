@@ -25,7 +25,8 @@
 #   integrated), measures what it can decode and encode with Jellyfin's own
 #   ffmpeg, passes it into the Jellyfin stack and switches Jellyfin to
 #   hardware transcoding with exactly those capabilities. No GPU: software
-#   transcoding, as before.
+#   transcoding, as before. (Already have Jellyfin running? The same GPU
+#   setup on its own is jellyfin-hw-transcoding.sh.)
 #
 # Every step is idempotent (safe to re-run) and isolated: a step that cannot be
 # completed prints what to finish in the UI and the rest still runs.
