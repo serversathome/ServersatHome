@@ -596,7 +596,8 @@ manual_exit() {
 # A careful text edit rather than a YAML round trip, so comments and layout
 # survive: it only appends keys or list items inside the service's block.
 patch_compose() {
-    MODE="$GPU_VENDOR" GID_NOTES="$GID_NOTES" NV_RUNTIME="$NV_RUNTIME" python3 - "$@" <<'PY'
+    MODE="$GPU_VENDOR" GID_NOTES="$GID_NOTES" NV_RUNTIME="$NV_RUNTIME" PASSTHROUGH="${PASSTHROUGH:-1}" \
+    MOD="${MOD:-}" MOD_VALUE="${MOD_VALUE:-}" python3 - "$@" <<'PY'
 import os, re, sys
 path, svc, out = sys.argv[1:4]
 mode = os.environ["MODE"]
@@ -655,11 +656,8 @@ def ensure_list(key, wanted, present):
         if add: inserts.append((last, [" " * iind + "- " + a for a in add]))
     else:
         tail.extend([" " * child + key + ":"] + [" " * (child + step) + "- " + a for a in wanted])
-def ensure_env(wanted):
-    """wanted: {NAME: value}. Works with a list (- NAME=value) or a mapping (NAME: value)."""
-    if "environment" not in keys:
-        tail.extend([" " * child + "environment:"] + [" " * (child + step) + f"- {k}={v}" for k, v in wanted.items()])
-        return
+def env_block():
+    """-> (have {NAME: (value, line index)}, last line, item indent, style) of environment:"""
     i, rest = keys["environment"]
     if rest and not rest.startswith("#"): fail("'environment:' is written inline; edit it by hand")
     have, last, item_ind, style = {}, i, None, None
@@ -674,9 +672,18 @@ def ensure_env(wanted):
             style = "list"; kv = st[1:].strip().strip("\"'").split("=", 1)
         else:
             style = "map"; kv = [x.strip().strip("\"'") for x in st.split(":", 1)]
-        have[kv[0]] = kv[1] if len(kv) > 1 else ""
+        have[kv[0]] = (kv[1] if len(kv) > 1 else "", j)
         last = j
-    item_ind = item_ind if item_ind is not None else child + step
+    return have, last, (item_ind if item_ind is not None else child + step), style
+changed = []
+def ensure_env(wanted):
+    """wanted: {NAME: value}. Works with a list (- NAME=value) or a mapping (NAME: value)."""
+    if "environment" not in keys:
+        if not any(t.strip() == "environment:" for t in tail): tail.append(" " * child + "environment:")
+        tail.extend([" " * (child + step) + f"- {k}={v}" for k, v in wanted.items()])
+        return
+    have, last, item_ind, style = env_block()
+    have = {k: v for k, (v, _) in have.items()}
     add = []
     for k, v in wanted.items():
         if k not in have:
@@ -684,7 +691,23 @@ def ensure_env(wanted):
         elif k == "NVIDIA_DRIVER_CAPABILITIES" and have[k] not in ("all",) and "video" not in have[k].split(","):
             fail(f"NVIDIA_DRIVER_CAPABILITIES is set to '{have[k]}', which leaves out video encoding; change it to 'all' by hand")
     if add: inserts.append((last, [" " * item_ind + a for a in add]))
-if mode == "nvidia" and os.environ["NV_RUNTIME"] == "1" and "deploy" not in keys:
+def ensure_mod(mod, value):
+    """DOCKER_MODS must include mod: appended with | to an existing value, else set to value."""
+    if "environment" in keys:
+        have, _, _, style = env_block()
+        if "DOCKER_MODS" in have:
+            cur, j = have["DOCKER_MODS"]
+            if mod in cur.split("|"): return
+            l = lines[j]
+            comment = re.search(r"\s+#.*$", l)
+            new = f"{cur}|{mod}" if cur else mod
+            lines[j] = " " * ind(l) + (f"- DOCKER_MODS={new}" if style == "list" else f"DOCKER_MODS: {new}") + (comment.group(0) if comment else "")
+            changed.append(j)
+            return
+    ensure_env({"DOCKER_MODS": value})
+if os.environ["PASSTHROUGH"] != "1":
+    pass
+elif mode == "nvidia" and os.environ["NV_RUNTIME"] == "1" and "deploy" not in keys:
     if "runtime" in keys:
         if keys["runtime"][1].split("#")[0].strip().strip("\"'") != "nvidia":
             fail(f"the service already sets 'runtime: {keys['runtime'][1]}'; change it to nvidia by hand")
@@ -704,7 +727,8 @@ elif mode == "nvidia":
 else:
     ensure_list("group_add", [f'"{g}"  # {note}' for g, note in gid_notes], lambda items, w: w.split("#")[0].strip().strip('"') in items)
     ensure_list("devices", ["/dev/dri:/dev/dri"], lambda items, w: any(re.match(r"/dev/dri(/|:|$)", x) for x in items))
-if not inserts and not tail: sys.exit(1)
+if os.environ["MOD"]: ensure_mod(os.environ["MOD"], os.environ["MOD_VALUE"] or os.environ["MOD"])
+if not inserts and not tail and not changed: sys.exit(1)
 # Inserting at the same spot puts the later insert first, so the new keys
 # (tail) go in before any items appended to an existing last key.
 order = [(end - 1, 0, tail)] if tail else []
@@ -746,73 +770,122 @@ opencl_in_container() {
 
 step 4 "Giving Jellyfin access to the GPU"
 if [ "$GPU_VENDOR" = nvidia ]; then HAS_GPU=$C_NVIDIA; else HAS_GPU=$C_DRI; fi
-if [ "$HAS_GPU" = 1 ]; then
-    ok "The container already has access to the GPU."
+# Full HDR tone mapping (HLG, Dolby Vision) needs OpenCL. linuxserver's image
+# leaves Intel's OpenCL runtime out and offers it as a mod, installed when the
+# container starts. It is added in the same compose edit as the GPU lines, or
+# on its own when the GPU is already set up. (The test container skips the
+# startup scripts, so a mod that is already set is checked further down.)
+OPENCL_MOD="linuxserver/mods:jellyfin-opencl-intel"
+WANT_MOD=0
+[ "$GPU_VENDOR" = intel ] && [ "$GPU_TONEMAP" != 1 ] && [[ "$JELLYFIN_IMAGE" == *linuxserver/jellyfin* ]] \
+    && [[ "$C_MODS" != *jellyfin-opencl-intel* ]] && WANT_MOD=1
+if [ "$HAS_GPU" = 1 ]; then ok "The container already has access to the GPU."; else say "The Jellyfin container can't see the GPU yet."; fi
+
+# Can the compose file be updated? (sets TARGET, or WHY when it cannot)
+TARGET=""; WHY=""
+if [[ "$C_PROJECT" == ix-* ]]; then WHY="ix"
+elif [ -z "$C_PROJECT" ]; then WHY="'$CONTAINER' wasn't started with Docker Compose, so there's no compose file to update automatically."
+elif [ "${#COMPOSE[@]}" -eq 0 ]; then WHY="Docker Compose isn't installed on this host, so the container can't be recreated automatically."
 else
-    say "The Jellyfin container can't see the GPU yet."
-    if [[ "$C_PROJECT" == ix-* ]]; then
+    IFS=, read -ra COMPOSE_FILES <<<"$C_FILES"
+    for f in "${COMPOSE_FILES[@]}"; do
+        [ -f "$f" ] || continue
+        grep -qE "^[[:space:]]+[\"']?${C_SERVICE}[\"']?:[[:space:]]*(#.*)?$" "$f" && { TARGET="$f"; break; }
+    done
+    [ -n "$TARGET" ] || WHY="The compose file for '$CONTAINER' (${C_FILES:-not recorded}) isn't on this host. Portainer keeps its stacks inside Portainer: edit the stack there."
+fi
+if [ "$HAS_GPU" = 0 ] && [ -n "$WHY" ]; then
+    if [ "$WHY" = ix ]; then
         echo ""
         warn "'$CONTAINER' is a TrueNAS catalog app, and TrueNAS manages its settings."
         say "In the TrueNAS UI go to Apps > Jellyfin > Edit > GPU Configuration, select your GPU, save, then run this script again."
         exit 1
     fi
-    [ -n "$C_PROJECT" ] || manual_exit "'$CONTAINER' wasn't started with Docker Compose, so there's no compose file to update automatically."
-    [ "${#COMPOSE[@]}" -gt 0 ] || manual_exit "Docker Compose isn't installed on this host, so the container can't be recreated automatically."
-    IFS=, read -ra COMPOSE_FILES <<<"$C_FILES"
-    TARGET=""
+    manual_exit "$WHY"
+fi
+[ -n "$WHY" ] && WANT_MOD=0   # the summary explains how to add it by hand
+
+# compose_args <file to use in place of TARGET>
+compose_args() {
+    local f envf
+    COMPOSE_ARGS=(-p "$C_PROJECT")
+    [ -n "$C_WORKDIR" ] && COMPOSE_ARGS+=(--project-directory "$C_WORKDIR")
     for f in "${COMPOSE_FILES[@]}"; do
-        [ -f "$f" ] || continue
-        grep -qE "^[[:space:]]+[\"']?${C_SERVICE}[\"']?:[[:space:]]*(#.*)?$" "$f" && { TARGET="$f"; break; }
+        if [ "$f" = "$TARGET" ]; then COMPOSE_ARGS+=(-f "$1"); else COMPOSE_ARGS+=(-f "$f"); fi
     done
-    [ -n "$TARGET" ] || manual_exit "The compose file for '$CONTAINER' (${C_FILES:-not recorded}) isn't on this host. Portainer keeps its stacks inside Portainer: edit the stack there."
+    if [ -n "$C_ENVFILES" ]; then IFS=, read -ra envf <<<"$C_ENVFILES"; for f in "${envf[@]}"; do [ -f "$f" ] && COMPOSE_ARGS+=(--env-file "$f"); done; fi
+}
+MOD_ADDED=0
+if [ "$HAS_GPU" = 0 ] || [ "$WANT_MOD" = 1 ]; then
     # Next to the real file, not in /tmp: Docker installed as a snap (Ubuntu)
     # can't read the host's /tmp. Removed on exit.
     PATCHED="$(dirname "$TARGET")/.$(basename "$TARGET").jellyfin-hw-transcoding.tmp"
-    reason=$(patch_compose "$TARGET" "$C_SERVICE" "$PATCHED" 2>&1); rc=$?
+    MOD_ARG=""; MOD_VALUE_ARG=""
+    if [ "$WANT_MOD" = 1 ]; then MOD_ARG="$OPENCL_MOD"; MOD_VALUE_ARG="${C_MODS:+$C_MODS|}$OPENCL_MOD"; fi
+    reason=$(PASSTHROUGH=$(( 1 - HAS_GPU )) MOD="$MOD_ARG" MOD_VALUE="$MOD_VALUE_ARG" patch_compose "$TARGET" "$C_SERVICE" "$PATCHED" 2>&1); rc=$?
     case $rc in
         0) ;;
         1) rm -f "$PATCHED"; PATCHED="" ;;   # already in the file: the container just was not recreated since
-        *) manual_exit "The compose file couldn't be updated automatically ($reason)." ;;
+        *) rm -f "$PATCHED"; PATCHED=""
+           [ "$HAS_GPU" = 0 ] && manual_exit "The compose file couldn't be updated automatically ($reason)."
+           note "The tone mapping add-on couldn't be added to the compose file automatically ($reason). The summary shows the line to add by hand."
+           WANT_MOD=0 ;;
     esac
-    # compose_args <file to use in place of TARGET>
-    compose_args() {
-        local f envf
-        COMPOSE_ARGS=(-p "$C_PROJECT")
-        [ -n "$C_WORKDIR" ] && COMPOSE_ARGS+=(--project-directory "$C_WORKDIR")
-        for f in "${COMPOSE_FILES[@]}"; do
-            if [ "$f" = "$TARGET" ]; then COMPOSE_ARGS+=(-f "$1"); else COMPOSE_ARGS+=(-f "$f"); fi
-        done
-        if [ -n "$C_ENVFILES" ]; then IFS=, read -ra envf <<<"$C_ENVFILES"; for f in "${envf[@]}"; do [ -f "$f" ] && COMPOSE_ARGS+=(--env-file "$f"); done; fi
-    }
+fi
+if [ "$HAS_GPU" = 0 ] || [ "$WANT_MOD" = 1 ]; then
     if [ -n "$PATCHED" ]; then
-        say "These lines will be added to ${B}$TARGET${N}:"
+        if [ "$HAS_GPU" = 1 ]; then
+            say "For full HDR tone mapping, one line can be added to ${B}$TARGET${N}:"
+        else
+            say "These lines will be added to ${B}$TARGET${N}:"
+        fi
         echo ""
         diff "$TARGET" "$PATCHED" | sed -n 's/^> //p' | sed "s/^/    ${G}+ /; s/\$/${N}/"
+        echo ""
+        [ "$WANT_MOD" = 1 ] && detail "The DOCKER_MODS line adds Intel's OpenCL runtime (a linuxserver add-on), so HLG and Dolby Vision HDR videos are tone mapped too, not only HDR10. Jellyfin's first start takes a minute longer while it installs."
         compose_args "$PATCHED"
         "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" config -q 2>"$WORK_DIR/config.err" \
             || manual_exit "The updated compose file didn't pass Docker Compose's check: $(head -3 "$WORK_DIR/config.err" | tr '\n' ' ')"
-        QUESTION="Add these lines and recreate the Jellyfin container? Jellyfin restarts, and anything playing will stop. A backup of the compose file is kept."
+        if [ "$HAS_GPU" = 1 ]; then
+            QUESTION="Add this line and recreate the Jellyfin container? Jellyfin restarts, and anything playing will stop. A backup of the compose file is kept."
+        else
+            QUESTION="Add these lines and recreate the Jellyfin container? Jellyfin restarts, and anything playing will stop. A backup of the compose file is kept."
+        fi
     else
-        say "$TARGET already gives Jellyfin the GPU; the container just hasn't been recreated since."
+        say "$TARGET already has these settings; the container just hasn't been recreated since."
         QUESTION="Recreate the Jellyfin container now? Jellyfin restarts, and anything playing will stop."
     fi
-    confirm "$QUESTION" || manual_exit "Okay, nothing was changed."
-    if [ -n "$PATCHED" ]; then
-        BACKUP="$TARGET.bak-$(date +%Y%m%d-%H%M%S)"
-        cp -p "$TARGET" "$BACKUP"
-        cat "$PATCHED" > "$TARGET"   # cat > keeps the file's owner and mode
-        ok "Compose file updated."
-        detail "Backup: $BACKUP"
+    RECREATE=1
+    if ! confirm "$QUESTION"; then
+        [ "$HAS_GPU" = 0 ] && manual_exit "Okay, nothing was changed."
+        echo ""; say "Okay, skipping full HDR tone mapping."
+        rm -f "$PATCHED"; PATCHED=""; RECREATE=0; WANT_MOD=0
     fi
-    compose_args "$TARGET"
-    say "Recreating the container..."
-    "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" up -d --no-deps "$C_SERVICE" >"$WORK_DIR/up.log" 2>&1 \
-        || { [ -n "${BACKUP:-}" ] && cat "$BACKUP" > "$TARGET"; cat "$WORK_DIR/up.log" >&2; die "Docker Compose couldn't recreate the container. ${BACKUP:+The compose file was put back as it was. }Start Jellyfin again with: ${COMPOSE[*]} -p $C_PROJECT up -d $C_SERVICE"; }
-    # The container may have a new name if compose names it; find it by its labels.
-    newname=$(docker ps --filter "label=com.docker.compose.project=$C_PROJECT" --filter "label=com.docker.compose.service=$C_SERVICE" --format '{{.Names}}' | head -1)
-    [ -n "$newname" ] && CONTAINER="$newname"
-    inspect_container
-    ok "Container recreated with access to the GPU."
+    if [ "$RECREATE" = 1 ]; then
+        if [ -n "$PATCHED" ]; then
+            BACKUP="$TARGET.bak-$(date +%Y%m%d-%H%M%S)"
+            cp -p "$TARGET" "$BACKUP"
+            cat "$PATCHED" > "$TARGET"   # cat > keeps the file's owner and mode
+            ok "Compose file updated."
+            detail "Backup: $BACKUP"
+        fi
+        compose_args "$TARGET"
+        since=$(date +%s)
+        say "Recreating the container..."
+        "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" up -d --no-deps "$C_SERVICE" >"$WORK_DIR/up.log" 2>&1 \
+            || { [ -n "${BACKUP:-}" ] && cat "$BACKUP" > "$TARGET"; cat "$WORK_DIR/up.log" >&2; die "Docker Compose couldn't recreate the container. ${BACKUP:+The compose file was put back as it was. }Start Jellyfin again with: ${COMPOSE[*]} -p $C_PROJECT up -d $C_SERVICE"; }
+        # The container may have a new name if compose names it; find it by its labels.
+        newname=$(docker ps --filter "label=com.docker.compose.project=$C_PROJECT" --filter "label=com.docker.compose.service=$C_SERVICE" --format '{{.Names}}' | head -1)
+        [ -n "$newname" ] && CONTAINER="$newname"
+        inspect_container
+        if [ "$HAS_GPU" = 0 ]; then ok "Container recreated with access to the GPU."; else ok "Container recreated."; fi
+        if [ "$WANT_MOD" = 1 ]; then
+            MOD_ADDED=1
+            # The mod installs before Jellyfin starts; OpenCL is checked once it has.
+            wait_for "the OpenCL add-on to install and Jellyfin to start" 300 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q 'Startup complete'" \
+                || warn "Jellyfin hasn't finished starting yet; the OpenCL check below may fail until it has."
+        fi
+    fi
 fi
 [ "$C_STATE" = running ] || { docker start "$CONTAINER" >/dev/null && inspect_container; }
 [ "$C_STATE" = running ] || die "'$CONTAINER' isn't running ($C_STATE). Start it, then run this script again."
@@ -827,9 +900,14 @@ else
         manual_exit "The GPU is passed through, but Jellyfin isn't allowed to open $GPU_RENDER inside '$CONTAINER'. It needs to be in the group(s) that own the device (GID $GIDS)."
     fi
 fi
-if [ "$GPU_VENDOR" != nvidia ] && [ "$GPU_TONEMAP" != 1 ] && opencl_in_container; then
-    GPU_TONEMAP=1
-    ok "OpenCL works inside the container, so full HDR tone mapping is available too."
+if [ "$GPU_VENDOR" != nvidia ] && [ "$GPU_TONEMAP" != 1 ]; then
+    if opencl_in_container; then
+        GPU_TONEMAP=1
+        if [ "$MOD_ADDED" = 1 ]; then ok "The OpenCL add-on is installed: full HDR tone mapping is available."
+        else ok "OpenCL works inside the container, so full HDR tone mapping is available too."; fi
+    elif [ "$MOD_ADDED" = 1 ]; then
+        warn "The OpenCL add-on was added, but OpenCL doesn't work in the container yet. Jellyfin is set up without full tone mapping for now; the summary says what to check."
+    fi
 fi
 
 # ── 5. Transcoding settings ─────────────────────────────────────────────────
@@ -924,13 +1002,14 @@ def rows():
                                      ("EnableDecodingColorDepth10HevcRext", "HEVC RExt 10-bit"), ("EnableDecodingColorDepth12HevcRext", "HEVC RExt 12-bit")) if on(flag)]
     enc = ["h264"] + [c for c, f in (("hevc", "AllowHevcEncoding"), ("av1", "AllowAv1Encoding")) if on(f)] if on("EnableHardwareEncoding") else []
     lp = [c for c, f in (("h264", "EnableIntelLowPowerH264HwEncoder"), ("hevc", "EnableIntelLowPowerHevcHwEncoder")) if on(f)]
-    tm = [t for f, t in (("EnableTonemapping", "Full (OpenCL/CUDA)"), ("EnableVppTonemapping", "HDR10 via Intel driver")) if on(f)]
+    full, vpp = on("EnableTonemapping"), on("EnableVppTonemapping")
+    tm = "Full, with Intel's driver for HDR10" if full and vpp else "Full" if full else "HDR10 only (Intel driver)" if vpp else ""
     r = [("Hardware acceleration", ACCEL.get(acc, acc)),
          ("Hardware decoding", names([c for c in (get("HardwareDecodingCodecs") or "").split(",") if c]) if hw else "Off"),
          ("10-bit decoding", (", ".join(ten) or "Off") if hw else "Off"),
          ("Hardware encoding", names(enc) if hw else "Off")]
     if e["VENDOR"] == "intel": r.append(("Low-power encoding", names(lp) if hw else "Off"))
-    r.append(("HDR tone mapping", (" + ".join(tm) or "Off") if hw else "Off"))
+    r.append(("HDR tone mapping", (tm or "Off") if hw else "Off"))
     return r
 e = os.environ
 dec = [c for c in e["DEC"].split(",") if c]; enc = [c for c in e["ENC"].split(",") if c]; lp = [c for c in e["LP"].split(",") if c]
