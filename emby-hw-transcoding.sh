@@ -697,11 +697,17 @@ else
 fi
 
 # ── 5. Transcoding settings ─────────────────────────────────────────────────
-# Emby keeps its transcoding page in encoding.xml in <programdata>/config,
-# which is /config/config in both Emby images. The folder is found on the
-# host through the container's volumes, so nothing has to run inside the
-# container, and the file is edited while Emby is stopped (a running Emby
-# would overwrite it), changing only the hardware fields.
+# Where Emby keeps its transcoding page depends on its version:
+#   Emby 4.10 and later: in its database, <programdata>/data/library.db, table
+#     NamedValues, as one JSON entry per settings section; the encoding
+#     section is the one whose NamedValueTypes name is config_encoding. The
+#     old encoding.xml is left behind after the one-time migration and is no
+#     longer read, so it can say anything.
+#   Older Emby: <programdata>/config/encoding.xml.
+# <programdata> is /config in both Emby images, found on the host through the
+# container's volumes, so nothing runs inside the container. Settings are read
+# read-only while Emby runs (so "Now" is what Emby really has) and written
+# only while Emby is stopped, changing just the hardware fields.
 step 5 "Updating $APP's transcoding settings"
 # host_path <path inside the container> -> the same path on the host
 host_path() {
@@ -733,11 +739,142 @@ for d in /config/config /config; do
 done
 [ -n "$CFG_HOST" ] || settings_by_hand "Couldn't find $APP's config folder on a volume this script can reach."
 ENC_FILE="$CFG_HOST/encoding.xml"
-detail "Settings file: $ENC_FILE"
+DB_FILE="$(dirname "$CFG_HOST")/data/library.db"
 
-# Can Emby save this file? If it can't (e.g. it belongs to root), the
-# dashboard still shows your change but Emby can't write it, so the change
-# is lost at the next restart and this script reads the old value.
+# The settings tool. All the Emby knowledge is here:
+#   HardwareAccelerationMode: 0 = No, 1 = Yes (Emby uses the codecs its own
+#     detection found), 2 = Advanced (a hand-picked codec list, kept as is).
+#   EnableHardwareEncoding: hardware encoding.
+#   EnableHardwareToneMapping: tone mapping on the GPU when supported.
+#   EnableSoftwareToneMapping (CPU) is left as the user set it.
+# Names and values from Emby's EncodingOptions and its dashboard's
+# transcoding page; the database layout from Emby 4.10's own SQL.
+#
+#   emby_settings store <db> <xml>           -> "db" or "xml": where this Emby keeps them
+#   emby_settings plan  <store> <path> <out> -> "label<TAB>now<TAB>after" rows, the new
+#                                               value in <out>; exit 1: nothing to change
+#   emby_settings write <store> <path> <new> -> saves <new> (Emby must be stopped)
+#   emby_settings mode  <store> <path>       -> HardwareAccelerationMode as saved now
+emby_settings() {
+    python3 - "$@" <<'PY'
+import json, os, sqlite3, sys, xml.etree.ElementTree as ET
+action, args = sys.argv[1], sys.argv[2:]
+KEY = "config_encoding"
+Q = """select v.Value from NamedValues v join NamedValueTypes t on t.NamedValueTypeId = v.NamedValueTypeId
+       where t.Name = ? limit 1"""
+def ro(db):
+    return sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
+def fail(msg):
+    print(msg, file=sys.stderr); sys.exit(2)
+
+if action == "store":
+    db, xml = args
+    if os.path.exists(db):
+        try:
+            if ro(db).execute(Q, (KEY,)).fetchone(): print("db"); sys.exit(0)
+        except sqlite3.Error:
+            pass    # no NamedValues table: an Emby from before 4.10
+    print("xml"); sys.exit(0)
+
+# One small interface over both stores: get(name) -> str|None, put(name, value)
+class JsonSettings:
+    def __init__(self, text):
+        try: self.d = json.loads(text)
+        except ValueError as ex: fail(f"the {KEY} entry in Emby's database isn't valid JSON ({ex})")
+        if not isinstance(self.d, dict): fail(f"the {KEY} entry in Emby's database isn't a JSON object")
+    def key(self, name):   # keep whatever capitalisation Emby used
+        return next((k for k in self.d if k.lower() == name.lower()), name)
+    def get(self, name):
+        v = self.d.get(self.key(name))
+        return None if v is None else str(v).lower() if isinstance(v, bool) else str(v)
+    def put(self, name, value):
+        self.d[self.key(name)] = int(value) if name == "HardwareAccelerationMode" else value
+    def dump(self):
+        return json.dumps(self.d, separators=(",", ":"), ensure_ascii=False)
+
+class XmlSettings:
+    def __init__(self, path):
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            try: self.root = ET.parse(path).getroot()
+            except ET.ParseError as ex: fail(f"{path} is not valid XML ({ex})")
+            if self.root.tag != "EncodingOptions": fail(f"{path} has root <{self.root.tag}>, not <EncodingOptions>")
+        else:
+            self.root = ET.Element("EncodingOptions")
+    def get(self, name):
+        return self.root.findtext(name)
+    def put(self, name, value):
+        el = self.root.find(name)
+        if el is None: el = ET.SubElement(self.root, name)
+        el.text = ("true" if value else "false") if isinstance(value, bool) else str(value)
+    def dump(self):
+        ET.indent(self.root, space="  ")
+        return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(self.root, encoding="unicode")
+
+def load(store, path):
+    if store == "db":
+        row = ro(path).execute(Q, (KEY,)).fetchone()
+        if not row: fail(f"Emby's database has no {KEY} entry")
+        return JsonSettings(row[0])
+    return XmlSettings(path)
+
+if action == "mode":
+    print(load(*args).get("HardwareAccelerationMode") or ""); sys.exit(0)
+
+if action == "plan":
+    store, path, out = args
+    st = load(store, path)
+    on = lambda n: (st.get(n) or "").lower() == "true"
+    MODES = {"0": "No", "1": "Yes, Emby picks the codecs", "2": "Advanced, your own codec list"}
+    def rows():
+        mode = st.get("HardwareAccelerationMode") or "0"
+        hw_tm, sw_tm = on("EnableHardwareToneMapping"), on("EnableSoftwareToneMapping")
+        tm = "GPU, with CPU fallback" if hw_tm and sw_tm else "On the GPU" if hw_tm else "CPU only" if sw_tm else "Off"
+        return [("Hardware acceleration", MODES.get(mode, mode)),
+                ("Hardware encoding", "On" if on("EnableHardwareEncoding") else "Off"),
+                ("HDR tone mapping", tm)]
+    now, changed = rows(), False
+    def want(name, value):
+        global changed
+        text = ("true" if value else "false") if isinstance(value, bool) else str(value)
+        if st.get(name) != text: st.put(name, value); changed = True
+    if (st.get("HardwareAccelerationMode") or "0") != "2": want("HardwareAccelerationMode", 1)
+    want("EnableHardwareEncoding", True)
+    want("EnableHardwareToneMapping", True)
+    for (label, before), (_, after) in zip(now, rows()):
+        print(f"{label}\t{before}\t{after}")
+    if not changed: sys.exit(1)
+    open(out, "w", encoding="utf-8").write(st.dump())
+    sys.exit(0)
+
+if action == "write":
+    store, path, new = args
+    value = open(new, encoding="utf-8").read()
+    if store == "db":
+        con = sqlite3.connect(path, timeout=30)
+        with con:
+            tid = con.execute("select NamedValueTypeId from NamedValueTypes where Name = ? limit 1", (KEY,)).fetchone()
+            if not tid: fail(f"Emby's database has no {KEY} entry")
+            con.execute("replace into NamedValues (NamedValueTypeId, Value) values (?, ?)", (tid[0], value))
+        con.close()
+    else:
+        open(path, "w", encoding="utf-8").write(value)
+    sys.exit(0)
+fail(f"unknown action {action}")
+PY
+}
+
+STORE=$(emby_settings store "$DB_FILE" "$ENC_FILE")
+if [ "$STORE" = db ]; then
+    SETTINGS="$DB_FILE"
+    detail "Settings: Emby's database, $DB_FILE (the config_encoding entry)"
+else
+    SETTINGS="$ENC_FILE"
+    detail "Settings file: $ENC_FILE"
+fi
+
+# Older Emby only: can Emby save encoding.xml? If it can't (e.g. it belongs to
+# root), the dashboard shows a change but Emby can't write it to disk.
+# (Emby 4.10+ saves to its database, so a stale encoding.xml doesn't matter.)
 # emby_can_write -> 0 if Emby's user can write the file; prints the owner.
 emby_can_write() {
     python3 -c '
@@ -750,7 +887,7 @@ ok = (uid == 0 or (st.st_uid == uid and st.st_mode & 0o200)
       or (st.st_gid in groups and st.st_mode & 0o020) or st.st_mode & 0o002)
 sys.exit(0 if ok else 1)' "$1" "$C_RUN_UID" "$C_RUN_GID" "$C_GIDLIST,$C_GROUPS"
 }
-if [ -f "$ENC_FILE" ] && ! owner=$(emby_can_write "$ENC_FILE"); then
+if [ "$STORE" = xml ] && [ -f "$ENC_FILE" ] && ! owner=$(emby_can_write "$ENC_FILE"); then
     echo ""
     warn "Emby can't save its transcoding settings: encoding.xml belongs to ${owner% *} (permissions ${owner#* }), but Emby runs as user $C_RUN_UID. Changes you make on Emby's Transcoding page show up but aren't saved, and are lost when Emby restarts. That also means the 'Now' column below may not match what the dashboard shows."
     SYS_OWNER=$(stat -c '%u:%g' "$CFG_HOST/system.xml")
@@ -766,62 +903,9 @@ if [ -f "$ENC_FILE" ] && ! owner=$(emby_can_write "$ENC_FILE"); then
     fi
 fi
 
-# edit_encoding <in-file (may be missing)> <out-file> -> prints "label<TAB>now<TAB>after"
-# rows; exit 1 when nothing would change.
-#   HardwareAccelerationMode: 0 = No, 1 = Yes (Emby uses the codecs its own
-#     detection found), 2 = Advanced (a hand-picked codec list, kept as is).
-#   EnableHardwareToneMapping: tone mapping on the GPU when supported.
-#   EnableSoftwareToneMapping (CPU) is left as the user set it.
-# Names and values from Emby's EncodingOptions and its dashboard's
-# transcoding page.
-edit_encoding() {
-    python3 - "$@" <<'PY'
-import os, sys, xml.etree.ElementTree as ET
-src, out = sys.argv[1:3]
-XSI, XSD = "http://www.w3.org/2001/XMLSchema-instance", "http://www.w3.org/2001/XMLSchema"
-ET.register_namespace("xsi", XSI); ET.register_namespace("xsd", XSD)
-if os.path.exists(src) and os.path.getsize(src) > 0:
-    try:
-        root = ET.parse(src).getroot()
-    except ET.ParseError as ex:
-        print(f"{src} is not valid XML ({ex})", file=sys.stderr); sys.exit(2)
-    if root.tag != "EncodingOptions":
-        print(f"{src} has root <{root.tag}>, not <EncodingOptions>", file=sys.stderr); sys.exit(2)
-else:
-    root = ET.Element("EncodingOptions")
-get = lambda name: root.findtext(name)
-on = lambda n: (get(n) or "").lower() == "true"
-changed = []
-def put(name, value):
-    text = ("true" if value else "false") if isinstance(value, bool) else value
-    if get(name) == text: return
-    changed.append(name)
-    el = root.find(name)
-    if el is None: el = ET.SubElement(root, name)
-    el.text = text
-MODES = {"0": "No", "1": "Yes, Emby picks the codecs", "2": "Advanced, your own codec list"}
-def rows():
-    mode = get("HardwareAccelerationMode") or "0"
-    hw_tm, sw_tm = on("EnableHardwareToneMapping"), on("EnableSoftwareToneMapping")
-    tm = "GPU, with CPU fallback" if hw_tm and sw_tm else "On the GPU" if hw_tm else "CPU only" if sw_tm else "Off"
-    return [("Hardware acceleration", MODES.get(mode, mode)),
-            ("Hardware encoding", "On" if on("EnableHardwareEncoding") else "Off"),
-            ("HDR tone mapping", tm)]
-now = rows()
-if (get("HardwareAccelerationMode") or "0") != "2": put("HardwareAccelerationMode", "1")
-put("EnableHardwareEncoding", True)
-put("EnableHardwareToneMapping", True)
-for (label, before), (_, after) in zip(now, rows()):
-    print(f"{label}\t{before}\t{after}")
-if not changed: sys.exit(1)
-ET.indent(root, space="  ")
-ET.ElementTree(root).write(out, encoding="utf-8", xml_declaration=True)
-PY
-}
-
-NEW_ENC="$WORK_DIR/encoding.xml"
-plan=$(edit_encoding "$ENC_FILE" "$NEW_ENC" 2>"$WORK_DIR/enc.err"); rc=$?
-[ "$rc" -le 1 ] || settings_by_hand "$APP's settings file couldn't be read: $(cat "$WORK_DIR/enc.err")"
+NEW_VALUE="$WORK_DIR/encoding.new"
+plan=$(emby_settings plan "$STORE" "$SETTINGS" "$NEW_VALUE" 2>"$WORK_DIR/enc.err"); rc=$?
+[ "$rc" -le 1 ] || settings_by_hand "$APP's settings couldn't be read: $(cat "$WORK_DIR/enc.err")"
 CHANGED=0
 echo ""
 printf '    %s%-23s %-28s %s%s\n' "$D" "" "Now" "After" "$N"
@@ -843,39 +927,59 @@ else
     say "Stopping $APP..."
     docker stop -t 60 "$CONTAINER" >/dev/null || die "Couldn't stop '$CONTAINER'. Nothing was changed."
     BACKUP=""
-    if [ -f "$ENC_FILE" ]; then
-        BACKUP="$ENC_FILE.bak-$(date +%Y%m%d-%H%M%S)"
-        cp -p "$ENC_FILE" "$BACKUP"
-        cat "$NEW_ENC" > "$ENC_FILE"          # cat > keeps the file's mode
+    if [ "$STORE" = db ]; then
+        # SQLite's own backup copies the database consistently, including
+        # anything still in its write-ahead log.
+        BACKUP="$DB_FILE.bak-$(date +%Y%m%d-%H%M%S)"
+        python3 -c 'import sqlite3, sys; s = sqlite3.connect(sys.argv[1]); d = sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()' "$DB_FILE" "$BACKUP" \
+            || { docker start "$CONTAINER" >/dev/null; die "Couldn't back up Emby's database, so nothing was changed and Emby was started again."; }
+        chown --reference="$DB_FILE" "$BACKUP"; chmod --reference="$DB_FILE" "$BACKUP"
+        emby_settings write db "$DB_FILE" "$NEW_VALUE" 2>"$WORK_DIR/write.err" \
+            || { docker start "$CONTAINER" >/dev/null; die "Couldn't save the settings in Emby's database ($(cat "$WORK_DIR/write.err")). Nothing was changed and Emby was started again."; }
+        # SQLite may have created its side files as root; Emby must own them.
+        for f in "$DB_FILE" "$DB_FILE-wal" "$DB_FILE-shm" "$DB_FILE-journal"; do
+            [ -e "$f" ] && chown --reference="$(dirname "$DB_FILE")" "$f" 2>/dev/null
+        done
+        chown --reference="$BACKUP" "$DB_FILE"
     else
-        cp "$NEW_ENC" "$ENC_FILE"
-        chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
-    fi
-    # Emby writes system.xml itself, so its owner is the user Emby saves as.
-    # Giving encoding.xml the same owner keeps Emby able to save it.
-    if chown --reference="$CFG_HOST/system.xml" "$ENC_FILE" && chmod u+rw "$ENC_FILE"; then
-        # The owner problem reported above (if any) is fixed now.
-        if [ -n "${OWNER_TODO:-}" ]; then
-            for i in "${!TODO_LIST[@]}"; do [ "${TODO_LIST[$i]}" = "$OWNER_TODO" ] && unset 'TODO_LIST[i]'; done
-            ok "encoding.xml now has the same owner as system.xml, so Emby can save it again."
+        if [ -f "$ENC_FILE" ]; then
+            BACKUP="$ENC_FILE.bak-$(date +%Y%m%d-%H%M%S)"
+            cp -p "$ENC_FILE" "$BACKUP"
+            cat "$NEW_VALUE" > "$ENC_FILE"          # cat > keeps the file's mode
+        else
+            cp "$NEW_VALUE" "$ENC_FILE"
+            chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
         fi
-    else
-        todo "Couldn't give $ENC_FILE the same owner as system.xml. Run: chown --reference=$CFG_HOST/system.xml $ENC_FILE"
+        # Emby writes system.xml itself, so its owner is the user Emby saves as.
+        # Giving encoding.xml the same owner keeps Emby able to save it.
+        if chown --reference="$CFG_HOST/system.xml" "$ENC_FILE" && chmod u+rw "$ENC_FILE"; then
+            if [ -n "${OWNER_TODO:-}" ]; then
+                for i in "${!TODO_LIST[@]}"; do [ "${TODO_LIST[$i]}" = "$OWNER_TODO" ] && unset 'TODO_LIST[i]'; done
+                ok "encoding.xml now has the same owner as system.xml, so Emby can save it again."
+            fi
+        else
+            todo "Couldn't give $ENC_FILE the same owner as system.xml. Run: chown --reference=$CFG_HOST/system.xml $ENC_FILE"
+        fi
     fi
     ok "Settings saved."
     [ -n "$BACKUP" ] && detail "Backup of the old settings: $BACKUP"
     say "Starting $APP..."
     if ! docker start "$CONTAINER" >/dev/null; then
-        [ -n "$BACKUP" ] && cat "$BACKUP" > "$ENC_FILE"
+        if [ "$STORE" = db ]; then
+            python3 -c 'import sqlite3, sys; s = sqlite3.connect(sys.argv[1]); d = sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()' "$BACKUP" "$DB_FILE"
+            chown --reference="$BACKUP" "$DB_FILE"
+        else
+            [ -n "$BACKUP" ] && cat "$BACKUP" > "$ENC_FILE"
+        fi
         docker start "$CONTAINER" >/dev/null
-        die "$APP didn't start with the new settings, so ${BACKUP:+the old settings were put back and }it was started again."
+        die "$APP didn't start with the new settings, so the old settings were put back and it was started again."
     fi
     CHANGED=1
-    # The server logs $APP_READY once it has loaded its configuration; a file
-    # it could not read would be reset to defaults, so read it back.
+    # Emby logs $APP_READY once it has loaded its settings; read them back
+    # from where they were saved.
     wait_for "$APP to finish starting" 240 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q '$APP_READY'" \
         || todo "$APP hasn't finished starting after 4 minutes. Check its log with: docker logs $CONTAINER"
-    mode_now=$(python3 -c 'import sys, xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("HardwareAccelerationMode") or "")' "$ENC_FILE" 2>/dev/null)
+    mode_now=$(emby_settings mode "$STORE" "$SETTINGS" 2>/dev/null)
     if [ "$mode_now" = 1 ] || [ "$mode_now" = 2 ]; then
         ok "Emby is back up with hardware acceleration switched on."
     else
