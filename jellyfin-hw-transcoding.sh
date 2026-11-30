@@ -779,6 +779,7 @@ OPENCL_MOD="linuxserver/mods:jellyfin-opencl-intel"
 WANT_MOD=0
 [ "$GPU_VENDOR" = intel ] && [ "$GPU_TONEMAP" != 1 ] && [[ "$JELLYFIN_IMAGE" == *linuxserver/jellyfin* ]] \
     && [[ "$C_MODS" != *jellyfin-opencl-intel* ]] && WANT_MOD=1
+GPU_CHANGED=0
 if [ "$HAS_GPU" = 1 ]; then ok "The container already has access to the GPU."; else say "The Jellyfin container can't see the GPU yet."; fi
 
 # Can the compose file be updated? (sets TARGET, or WHY when it cannot)
@@ -879,6 +880,7 @@ if [ "$HAS_GPU" = 0 ] || [ "$WANT_MOD" = 1 ]; then
         [ -n "$newname" ] && CONTAINER="$newname"
         inspect_container
         if [ "$HAS_GPU" = 0 ]; then ok "Container recreated with access to the GPU."; else ok "Container recreated."; fi
+        GPU_CHANGED=1   # the GPU lines or the OpenCL add-on were applied
         if [ "$WANT_MOD" = 1 ]; then
             MOD_ADDED=1
             # The mod installs before Jellyfin starts; OpenCL is checked once it has.
@@ -1096,7 +1098,7 @@ fi
 line="════════════════════════════════════════════════════════════════════"
 echo ""
 echo "  ${G}${line}${N}"
-if [ "$CHANGED" = 1 ]; then
+if [ "$CHANGED" = 1 ] || [ "$GPU_CHANGED" = 1 ]; then
     echo "   ${B}All done! Jellyfin now uses your GPU for transcoding.${N}"
 else
     echo "   ${B}All good! Jellyfin was already using your GPU for transcoding.${N}"
