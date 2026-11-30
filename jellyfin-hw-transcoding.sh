@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Jellyfin hardware transcoding, set up automatically, for a Jellyfin that is
-# already running in Docker (the GPU step of arr-complete.sh on its own).
+# Hardware transcoding for Jellyfin or Emby, set up automatically, for a
+# server that is already running in Docker (the GPU step of arr-complete.sh
+# on its own, extended to Emby).
+#
+# Jellyfin: any image named "jellyfin" (linuxserver, official, hotio, ...).
+# Emby: emby/embyserver (official) or linuxserver/emby. Emby detects its own
+# hardware codecs, so for Emby the script gives the container the GPU and
+# switches hardware acceleration on; Emby picks the codecs. Emby only uses
+# the GPU with an Emby Premiere subscription.
 #
 # What it does, in order:
 #   1. Finds your Jellyfin container (any image whose name is "jellyfin":
@@ -43,7 +50,7 @@
 #   sudo su -c "wget -O jellyfin-hw-transcoding.sh https://raw.githubusercontent.com/serversathome/ServersatHome/refs/heads/main/jellyfin-hw-transcoding.sh && bash jellyfin-hw-transcoding.sh"
 #
 # Options:
-#   --container NAME   the Jellyfin container (asked if there are several)
+#   --container NAME   the Jellyfin or Emby container (asked if there are several)
 #   --yes              answer yes to every question (non-interactive)
 # ============================================================================
 
@@ -151,6 +158,7 @@ codec_names() {  # "h264,hevc" -> "H.264, HEVC"
 accel_name() {
     case "$1" in
         qsv) echo "Intel Quick Sync (QSV)" ;; vaapi) echo "VA-API" ;; nvenc) echo "NVIDIA NVENC" ;;
+        auto) echo "Chosen by Emby (it detects your GPU itself)" ;;
         none|"") echo "None (software only)" ;; *) echo "$1" ;;
     esac
 }
@@ -175,7 +183,7 @@ PY
 }
 # ── Pre-flight ──────────────────────────────────────────────────────────────
 [ "$(id -u)" -eq 0 ] || die "Run this script as root (sudo su)."
-command -v docker  >/dev/null 2>&1 || die "Docker isn't installed on this machine. Run this script where Jellyfin's container runs (inside the VM or LXC on Proxmox)."
+command -v docker  >/dev/null 2>&1 || die "Docker isn't installed on this machine. Run this script where your media server's container runs (inside the VM or LXC on Proxmox)."
 command -v python3 >/dev/null 2>&1 || die "python3 isn't installed. Install it (Ubuntu/Debian/Proxmox: apt install python3) and run this script again."
 docker info >/dev/null 2>&1 || die "Docker isn't answering. Start it (Ubuntu/Debian: systemctl start docker; TrueNAS: enable the Apps service) and run this script again."
 # Docker Compose v2 (docker compose) or the older standalone docker-compose.
@@ -187,33 +195,36 @@ elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose); f
 IN_LXC=0
 { [ "$(systemd-detect-virt -c 2>/dev/null)" = lxc ] || grep -qa 'container=lxc' /proc/1/environ 2>/dev/null; } && IN_LXC=1
 
-# ── 1. The Jellyfin container ───────────────────────────────────────────────
-# Any container whose image repository is called "jellyfin" (tag and
-# registry ignored), so Jellyseerr, Jellystat and friends are not offered.
+# ── 1. The media server container ───────────────────────────────────────────
+# Any container whose image repository is called "jellyfin", "emby" or
+# "embyserver" (tag and registry ignored), so Jellyseerr, Jellystat, EmbyStat
+# and friends are not offered.
 echo ""
-echo "${B}Jellyfin hardware transcoding setup${N}"
-detail "Finds your GPU, tests what it can do, and sets Jellyfin up to use it. Nothing is changed without asking first."
+echo "${B}Media server hardware transcoding setup${N}"
+detail "Finds your GPU and sets Jellyfin or Emby up to use it. Nothing is changed without asking first."
 
-step 1 "Finding your Jellyfin container"
-if [ -z "$CONTAINER" ]; then
-    mapfile -t CANDIDATES < <(docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.State}}' | python3 -c '
+# app_of_image <image> -> jellyfin | emby | (nothing)
+app_of_image() {
+    python3 -c '
 import re, sys
-for line in sys.stdin:
-    name, image, state = line.rstrip("\n").split("\t")
-    repo = re.sub(r"@.*$", "", image)
-    repo = re.sub(r":[^/]*$", "", repo)
-    if repo.rsplit("/", 1)[-1].lower() == "jellyfin":
-        print(f"{name}\t{image}\t{state}")')
+repo = re.sub(r":[^/]*$", "", re.sub(r"@.*$", "", sys.argv[1])).rsplit("/", 1)[-1].lower()
+print({"jellyfin": "jellyfin", "emby": "emby", "embyserver": "emby"}.get(repo, ""))' "$1"
+}
+step 1 "Finding your media server"
+if [ -z "$CONTAINER" ]; then
+    mapfile -t CANDIDATES < <(docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.State}}' | while IFS=$'\t' read -r n img st; do
+        kind=$(app_of_image "$img"); [ -n "$kind" ] && printf '%s\t%s\t%s\t%s\n' "$n" "$img" "$st" "${kind^}"
+    done)
     case "${#CANDIDATES[@]}" in
-        0) die "No Jellyfin container found on this host (no container uses an image named 'jellyfin'). If yours has a different image, run the script with --container NAME." ;;
+        0) die "No Jellyfin or Emby container found on this host (no container uses an image named jellyfin, emby or embyserver). If yours has a different image, run the script with --container NAME." ;;
         1) CONTAINER="${CANDIDATES[0]%%$'\t'*}" ;;
         *)
-            say "There are several Jellyfin containers here:"
+            say "There are several media server containers here:"
             for i in "${!CANDIDATES[@]}"; do
-                IFS=$'\t' read -r n img st <<<"${CANDIDATES[$i]}"
-                printf '    %d) %-20s %s%s%s\n' "$(( i + 1 ))" "$n" "$D" "$img, $st" "$N"
+                IFS=$'\t' read -r n img st kind <<<"${CANDIDATES[$i]}"
+                printf '    %d) %-20s %-9s %s%s%s\n' "$(( i + 1 ))" "$n" "$kind" "$D" "$img, $st" "$N"
             done
-            [ "$ASSUME_YES" = 1 ] && die "There are several Jellyfin containers; pick one with --container NAME."
+            [ "$ASSUME_YES" = 1 ] && die "There are several media server containers; pick one with --container NAME."
             while :; do
                 read -rp "    Which one should be set up? [1-${#CANDIDATES[@]}] " pick
                 if [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#CANDIDATES[@]}" ]; then
@@ -254,7 +265,7 @@ out = {
     "C_FILES": labels.get("com.docker.compose.project.config_files", ""),
     "C_ENVFILES": labels.get("com.docker.compose.project.environment_file", ""),
     "C_CFGDIR": env.get("JELLYFIN_CONFIG_DIR", ""), "C_MOUNTS": json.dumps(mounts),
-    "C_MODS": env.get("DOCKER_MODS", ""),
+    "C_MODS": env.get("DOCKER_MODS", ""), "C_GIDLIST": env.get("GIDLIST", ""),
 }
 for k, v in out.items():
     print(k + "=" + shlex.quote(str(v)))')
@@ -263,7 +274,19 @@ for k, v in out.items():
 }
 inspect_container
 JELLYFIN_IMAGE="$C_IMAGE"
-ok "Found ${B}$CONTAINER${N}$([ "$C_STATE" = running ] || echo " (currently $C_STATE)")"
+APP_KIND=$(app_of_image "$C_IMAGE")
+if [ -z "$APP_KIND" ]; then
+    case "${CONTAINER,,}" in *emby*) APP_KIND=emby ;; *jellyfin*) APP_KIND=jellyfin ;; esac
+fi
+[ -n "$APP_KIND" ] || die "Couldn't tell whether '$CONTAINER' ($C_IMAGE) is Jellyfin or Emby. This script supports Jellyfin images and the emby/embyserver and linuxserver/emby images."
+APP="${APP_KIND^}"
+# The official Emby image runs Emby as UID/GID with extra groups from the
+# GIDLIST variable; group_add doesn't reach Emby's process there.
+EMBY_OFFICIAL=0
+[ "$APP_KIND" = emby ] && [[ "$C_IMAGE" != *linuxserver* ]] && EMBY_OFFICIAL=1
+# Log line each server prints once it has started and loaded its settings.
+if [ "$APP_KIND" = emby ]; then APP_READY="All entry points have started"; else APP_READY="Startup complete"; fi
+ok "Found ${B}$APP${N} in container ${B}$CONTAINER${N}$([ "$C_STATE" = running ] || echo " (currently $C_STATE)")"
 detail "Image: $JELLYFIN_IMAGE"
 [ -n "$C_PROJECT" ] && detail "Started by Docker Compose: ${C_FILES:-compose file not recorded}"
 
@@ -296,7 +319,7 @@ detect_gpu() {
         if [ "$IN_LXC" = 1 ]; then
             GPU_NOTE="This is an LXC container: the host has a ${GPU_VENDOR^^} GPU, but $GPU_RENDER hasn't been passed into this container. On Proxmox: select the LXC, then Resources > Add > Device Passthrough, add $GPU_RENDER (and /dev/dri/card0), restart the LXC and run this script again."
         else
-            GPU_NOTE="The ${GPU_VENDOR^^} GPU is listed, but $GPU_RENDER doesn't exist on this machine, so Docker can't hand it to Jellyfin."
+            GPU_NOTE="The ${GPU_VENDOR^^} GPU is listed, but $GPU_RENDER doesn't exist on this machine, so Docker can't hand it to $APP."
         fi
         GPU_VENDOR="none"
     fi
@@ -311,11 +334,11 @@ step 2 "Looking for a GPU"
 GPU_DRI_NODES=$(find /dev/dri -maxdepth 1 -name 'card*' -o -name 'renderD*' 2>/dev/null | sed 's|.*/||' | sort | tr '\n' ' ')
 GPU_DISPLAYS=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | sed 's/^[0-9a-f:.]* //')
 if [ "$GPU_VENDOR" = none ]; then
-    warn "No GPU that Jellyfin can use was found, so Jellyfin will keep transcoding on the CPU."
+    warn "No GPU that $APP can use was found, so $APP will keep transcoding on the CPU."
     if [ -n "$GPU_DISPLAYS" ] && ! printf '%s\n' "$GPU_DISPLAYS" | grep -viE '1234:1111|qemu|bochs|virtio|vmware|hyper-v|microsoft corporation|red hat' | grep -q .; then
         say "This looks like a virtual machine whose real GPU hasn't been passed through. Pass the GPU to the VM (on Proxmox: Hardware > Add > PCI Device), then run this script again."
     elif [[ "$GPU_DRI_NODES" == *card* ]]; then
-        say "There is a display device, but no video engine Jellyfin can use: its driver isn't loaded, or the GPU can't encode video."
+        say "There is a display device, but no video engine $APP can use: its driver isn't loaded, or the GPU can't encode video."
     fi
     [ -n "$GPU_NOTE" ] && say "$GPU_NOTE"
     echo ""
@@ -515,8 +538,17 @@ print_capabilities() {
     printf '      %-8s %s\n' "HDR" "$(gpu_tonemap_summary)"
     say "Jellyfin will use: ${B}$(accel_name "$GPU_ACCEL")${N}"
 }
-step 3 "Testing what your GPU can do"
-probe_gpu || die "$GPU_NOTE Nothing was changed."
+if [ "$APP_KIND" = emby ]; then
+    # Emby runs its own hardware detection (ffdetect) every time it starts and
+    # turns on the codecs it finds, so there is nothing to measure here.
+    step 3 "How Emby will use your GPU"
+    say "Emby tests your GPU itself each time it starts and picks the best codecs, so this script only needs to give Emby the GPU and switch hardware acceleration on."
+    note "Emby only uses the GPU for transcoding with an Emby Premiere subscription. Without one, the settings are saved but Emby keeps transcoding on the CPU."
+    GPU_ACCEL="auto"
+else
+    step 3 "Testing what your GPU can do"
+    probe_gpu || die "$GPU_NOTE Nothing was changed."
+fi
 
 # ── 4. GPU passthrough into the Jellyfin container ─────────────────────────
 # Intel / AMD: /dev/dri plus the groups that own the render and card nodes
@@ -529,6 +561,7 @@ probe_gpu || die "$GPU_NOTE Nothing was changed."
 # once its NVIDIA driver is on); otherwise a GPU device reservation whose
 # capabilities include "video". Without "video" NVENC/NVDEC are missing
 # inside the container even though nvidia-smi works.
+# Official Emby image: the GIDs go into its GIDLIST variable instead.
 RENDER_GID=""; VIDEO_GID=""; CARD_NODE=""; GID_NOTES=""
 if [ "$GPU_VENDOR" != nvidia ]; then
     RENDER_GID=$(stat -c '%g' "$GPU_RENDER")
@@ -569,6 +602,16 @@ EOF
 EOF
         echo ""
         detail "Started with docker run instead? Use: --gpus 'all,\"capabilities=compute,utility,video\"'"
+    elif [ "$EMBY_OFFICIAL" = 1 ]; then
+        local g
+        IFS=, read -ra g <<<"$GIDS"
+        echo "        environment:"
+        echo "          - GIDLIST=$(gidlist_value)  # GPU access: $(gid_comment)"
+        echo "        devices:"
+        echo "          - /dev/dri:/dev/dri"
+        echo ""
+        detail "(Add GIDLIST to your existing environment: list rather than making a second one. If GIDLIST is already set, add these numbers to it, separated by commas.)"
+        detail "Started with docker run instead? Use: --device /dev/dri:/dev/dri -e GIDLIST=$(gidlist_value)"
     else
         local g x n
         echo "        group_add:"
@@ -580,11 +623,31 @@ EOF
         detail "Started with docker run instead? Use: --device /dev/dri:/dev/dri$(for x in "${g[@]}"; do printf ' --group-add %s' "$x"; done)"
     fi
 }
+# GIDLIST for the official Emby image: the container's current list (or the
+# image default) plus this host's render and card GIDs.
+gidlist_value() {
+    python3 -c '
+import sys
+cur = [g for g in sys.argv[1].split(",") if g]
+for g in sys.argv[2].split(","):
+    if g and g not in cur: cur.append(g)
+print(",".join(cur))' "$C_GIDLIST" "$GIDS"
+}
+gid_comment() {  # "107 = /dev/dri/renderD128, 44 = /dev/dri/card0"
+    local x out=() n
+    IFS=, read -ra n <<<"$GID_NOTES"
+    for x in "${n[@]}"; do out+=("${x%%=*} = ${x#*=Access to }"); done
+    local IFS=$'\x1f'; local j="${out[*]}"; echo "${j//$'\x1f'/, }"
+}
+gidlist_has_gpu() {  # 0 if every GPU GID is in the container's GIDLIST
+    local g; IFS=, read -ra gs <<<"$GIDS"
+    for g in "${gs[@]}"; do [[ ",$C_GIDLIST," == *,$g,* ]] || return 1; done
+}
 manual_exit() {
     echo ""
     warn "$1"
     echo ""
-    say "To fix it, add this under the Jellyfin service in its compose file, then recreate the container:"
+    say "To fix it, add this under the $APP service in its compose file, then recreate the container:"
     echo ""
     manual_snippet
     echo ""
@@ -597,7 +660,8 @@ manual_exit() {
 # survive: it only appends keys or list items inside the service's block.
 patch_compose() {
     MODE="$GPU_VENDOR" GID_NOTES="$GID_NOTES" NV_RUNTIME="$NV_RUNTIME" PASSTHROUGH="${PASSTHROUGH:-1}" \
-    MOD="${MOD:-}" MOD_VALUE="${MOD_VALUE:-}" python3 - "$@" <<'PY'
+    MOD="${MOD:-}" MOD_VALUE="${MOD_VALUE:-}" EMBY_OFFICIAL="$EMBY_OFFICIAL" GIDLIST_VALUE="$(gidlist_value)" \
+    GID_COMMENT="$(gid_comment)" python3 - "$@" <<'PY'
 import os, re, sys
 path, svc, out = sys.argv[1:4]
 mode = os.environ["MODE"]
@@ -691,20 +755,29 @@ def ensure_env(wanted):
         elif k == "NVIDIA_DRIVER_CAPABILITIES" and have[k] not in ("all",) and "video" not in have[k].split(","):
             fail(f"NVIDIA_DRIVER_CAPABILITIES is set to '{have[k]}', which leaves out video encoding; change it to 'all' by hand")
     if add: inserts.append((last, [" " * item_ind + a for a in add]))
-def ensure_mod(mod, value):
-    """DOCKER_MODS must include mod: appended with | to an existing value, else set to value."""
+def ensure_joined(name, items, sep, value, comment=""):
+    """Variable `name` must contain every item: appended with sep to a value
+    already in the compose file, else set to `value` (with an optional comment)."""
     if "environment" in keys:
-        have, _, _, style = env_block()
-        if "DOCKER_MODS" in have:
-            cur, j = have["DOCKER_MODS"]
-            if mod in cur.split("|"): return
+        have, last, item_ind, style = env_block()
+        if name in have:
+            cur, j = have[name]
+            missing = [x for x in items if x not in cur.split(sep)]
+            if not missing: return
             l = lines[j]
-            comment = re.search(r"\s+#.*$", l)
-            new = f"{cur}|{mod}" if cur else mod
-            lines[j] = " " * ind(l) + (f"- DOCKER_MODS={new}" if style == "list" else f"DOCKER_MODS: {new}") + (comment.group(0) if comment else "")
+            old_comment = re.search(r"\s+#.*$", l)
+            new = sep.join([c for c in cur.split(sep) if c] + missing)
+            tail_c = old_comment.group(0) if old_comment else (f"  # {comment}" if comment else "")
+            lines[j] = " " * ind(l) + (f"- {name}={new}" if style == "list" else f"{name}: {new}") + tail_c
             changed.append(j)
             return
-    ensure_env({"DOCKER_MODS": value})
+        line = (f"- {name}={value}" if style != "map" else f"{name}: {value}") + (f"  # {comment}" if comment else "")
+        inserts.append((last, [" " * item_ind + line]))
+        return
+    if not any(t.strip() == "environment:" for t in tail): tail.append(" " * child + "environment:")
+    tail.append(" " * (child + step) + f"- {name}={value}" + (f"  # {comment}" if comment else ""))
+def ensure_mod(mod, value):
+    ensure_joined("DOCKER_MODS", [mod], "|", value)
 if os.environ["PASSTHROUGH"] != "1":
     pass
 elif mode == "nvidia" and os.environ["NV_RUNTIME"] == "1" and "deploy" not in keys:
@@ -724,6 +797,10 @@ elif mode == "nvidia":
     s = lambda n: " " * (child + step * n)
     tail.extend([s(0) + "deploy:", s(1) + "resources:", s(2) + "reservations:", s(3) + "devices:",
                  s(4) + "- driver: nvidia", s(4) + "  count: all", s(4) + "  capabilities: [gpu, compute, utility, video]"])
+elif os.environ["EMBY_OFFICIAL"] == "1":
+    # The official Emby image takes its extra groups from GIDLIST.
+    ensure_joined("GIDLIST", [g for g, _ in gid_notes], ",", os.environ["GIDLIST_VALUE"], "GPU access: " + os.environ["GID_COMMENT"])
+    ensure_list("devices", ["/dev/dri:/dev/dri"], lambda items, w: any(re.match(r"/dev/dri(/|:|$)", x) for x in items))
 else:
     ensure_list("group_add", [f'"{g}"  # {note}' for g, note in gid_notes], lambda items, w: w.split("#")[0].strip().strip('"') in items)
     ensure_list("devices", ["/dev/dri:/dev/dri"], lambda items, w: any(re.match(r"/dev/dri(/|:|$)", x) for x in items))
@@ -768,8 +845,10 @@ opencl_in_container() {
         -init_hw_device vaapi=va:"$GPU_RENDER" -init_hw_device opencl=ocl@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1
 }
 
-step 4 "Giving Jellyfin access to the GPU"
+step 4 "Giving $APP access to the GPU"
 if [ "$GPU_VENDOR" = nvidia ]; then HAS_GPU=$C_NVIDIA; else HAS_GPU=$C_DRI; fi
+# Official Emby image: the device alone isn't enough, GIDLIST needs the groups.
+[ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && [ "$HAS_GPU" = 1 ] && ! gidlist_has_gpu && HAS_GPU=0
 # Full HDR tone mapping (HLG, Dolby Vision) needs OpenCL. linuxserver's image
 # leaves Intel's OpenCL runtime out and offers it as a mod, installed when the
 # container starts. It is added in the same compose edit as the GPU lines, or
@@ -779,7 +858,7 @@ OPENCL_MOD="linuxserver/mods:jellyfin-opencl-intel"
 WANT_MOD=0
 [ "$GPU_VENDOR" = intel ] && [ "$GPU_TONEMAP" != 1 ] && [[ "$JELLYFIN_IMAGE" == *linuxserver/jellyfin* ]] \
     && [[ "$C_MODS" != *jellyfin-opencl-intel* ]] && WANT_MOD=1
-if [ "$HAS_GPU" = 1 ]; then ok "The container already has access to the GPU."; else say "The Jellyfin container can't see the GPU yet."; fi
+if [ "$HAS_GPU" = 1 ]; then ok "The container already has access to the GPU."; else say "The $APP container can't use the GPU yet."; fi
 
 # Can the compose file be updated? (sets TARGET, or WHY when it cannot)
 TARGET=""; WHY=""
@@ -798,7 +877,7 @@ if [ "$HAS_GPU" = 0 ] && [ -n "$WHY" ]; then
     if [ "$WHY" = ix ]; then
         echo ""
         warn "'$CONTAINER' is a TrueNAS catalog app, and TrueNAS manages its settings."
-        say "In the TrueNAS UI go to Apps > Jellyfin > Edit > GPU Configuration, select your GPU, save, then run this script again."
+        say "In the TrueNAS UI go to Apps > $APP > Edit > GPU Configuration, select your GPU, save, then run this script again."
         exit 1
     fi
     manual_exit "$WHY"
@@ -819,7 +898,7 @@ MOD_ADDED=0
 if [ "$HAS_GPU" = 0 ] || [ "$WANT_MOD" = 1 ]; then
     # Next to the real file, not in /tmp: Docker installed as a snap (Ubuntu)
     # can't read the host's /tmp. Removed on exit.
-    PATCHED="$(dirname "$TARGET")/.$(basename "$TARGET").jellyfin-hw-transcoding.tmp"
+    PATCHED="$(dirname "$TARGET")/.$(basename "$TARGET").hw-transcoding.tmp"
     MOD_ARG=""; MOD_VALUE_ARG=""
     if [ "$WANT_MOD" = 1 ]; then MOD_ARG="$OPENCL_MOD"; MOD_VALUE_ARG="${C_MODS:+$C_MODS|}$OPENCL_MOD"; fi
     reason=$(PASSTHROUGH=$(( 1 - HAS_GPU )) MOD="$MOD_ARG" MOD_VALUE="$MOD_VALUE_ARG" patch_compose "$TARGET" "$C_SERVICE" "$PATCHED" 2>&1); rc=$?
@@ -841,19 +920,18 @@ if [ "$HAS_GPU" = 0 ] || [ "$WANT_MOD" = 1 ]; then
         fi
         echo ""
         diff "$TARGET" "$PATCHED" | sed -n 's/^> //p' | sed "s/^/    ${G}+ /; s/\$/${N}/"
-        echo ""
-        [ "$WANT_MOD" = 1 ] && detail "The DOCKER_MODS line adds Intel's OpenCL runtime (a linuxserver add-on), so HLG and Dolby Vision HDR videos are tone mapped too, not only HDR10. Jellyfin's first start takes a minute longer while it installs."
+        [ "$WANT_MOD" = 1 ] && echo "" && detail "The DOCKER_MODS line adds Intel's OpenCL runtime (a linuxserver add-on), so HLG and Dolby Vision HDR videos are tone mapped too, not only HDR10. Jellyfin's first start takes a minute longer while it installs."
         compose_args "$PATCHED"
         "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" config -q 2>"$WORK_DIR/config.err" \
             || manual_exit "The updated compose file didn't pass Docker Compose's check: $(head -3 "$WORK_DIR/config.err" | tr '\n' ' ')"
         if [ "$HAS_GPU" = 1 ]; then
-            QUESTION="Add this line and recreate the Jellyfin container? Jellyfin restarts, and anything playing will stop. A backup of the compose file is kept."
+            QUESTION="Add this line and recreate the $APP container? $APP restarts, and anything playing will stop. A backup of the compose file is kept."
         else
-            QUESTION="Add these lines and recreate the Jellyfin container? Jellyfin restarts, and anything playing will stop. A backup of the compose file is kept."
+            QUESTION="Add these lines and recreate the $APP container? $APP restarts, and anything playing will stop. A backup of the compose file is kept."
         fi
     else
         say "$TARGET already has these settings; the container just hasn't been recreated since."
-        QUESTION="Recreate the Jellyfin container now? Jellyfin restarts, and anything playing will stop."
+        QUESTION="Recreate the $APP container now? $APP restarts, and anything playing will stop."
     fi
     RECREATE=1
     if ! confirm "$QUESTION"; then
@@ -873,7 +951,7 @@ if [ "$HAS_GPU" = 0 ] || [ "$WANT_MOD" = 1 ]; then
         since=$(date +%s)
         say "Recreating the container..."
         "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" up -d --no-deps "$C_SERVICE" >"$WORK_DIR/up.log" 2>&1 \
-            || { [ -n "${BACKUP:-}" ] && cat "$BACKUP" > "$TARGET"; cat "$WORK_DIR/up.log" >&2; die "Docker Compose couldn't recreate the container. ${BACKUP:+The compose file was put back as it was. }Start Jellyfin again with: ${COMPOSE[*]} -p $C_PROJECT up -d $C_SERVICE"; }
+            || { [ -n "${BACKUP:-}" ] && cat "$BACKUP" > "$TARGET"; cat "$WORK_DIR/up.log" >&2; die "Docker Compose couldn't recreate the container. ${BACKUP:+The compose file was put back as it was. }Start $APP again with: ${COMPOSE[*]} -p $C_PROJECT up -d $C_SERVICE"; }
         # The container may have a new name if compose names it; find it by its labels.
         newname=$(docker ps --filter "label=com.docker.compose.project=$C_PROJECT" --filter "label=com.docker.compose.service=$C_SERVICE" --format '{{.Names}}' | head -1)
         [ -n "$newname" ] && CONTAINER="$newname"
@@ -882,7 +960,7 @@ if [ "$HAS_GPU" = 0 ] || [ "$WANT_MOD" = 1 ]; then
         if [ "$WANT_MOD" = 1 ]; then
             MOD_ADDED=1
             # The mod installs before Jellyfin starts; OpenCL is checked once it has.
-            wait_for "the OpenCL add-on to install and Jellyfin to start" 300 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q 'Startup complete'" \
+            wait_for "the OpenCL add-on to install and Jellyfin to start" 300 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q '$APP_READY'" \
                 || warn "Jellyfin hasn't finished starting yet; the OpenCL check below may fail until it has."
         fi
     fi
@@ -890,7 +968,17 @@ fi
 [ "$C_STATE" = running ] || { docker start "$CONTAINER" >/dev/null && inspect_container; }
 [ "$C_STATE" = running ] || die "'$CONTAINER' isn't running ($C_STATE). Start it, then run this script again."
 
-if verify_in_container; then
+if [ "$APP_KIND" = emby ]; then
+    # Emby checks the GPU itself at startup; there may be no shell in its
+    # image to test with, so the container's configuration is checked instead.
+    if [ "$GPU_VENDOR" = nvidia ]; then gpu_ok=$C_NVIDIA; else gpu_ok=$C_DRI; fi
+    [ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && ! gidlist_has_gpu && gpu_ok=0
+    if [ "$gpu_ok" = 1 ]; then
+        ok "The container is set up with the GPU$([ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && echo " and the right groups in GIDLIST"). Emby detects it when it starts."
+    else
+        manual_exit "The container still doesn't have the GPU set up after recreating it."
+    fi
+elif verify_in_container; then
     ok "Checked from inside the container: Jellyfin can use the GPU."
 else
     detail "Error: $(printf '%s' "$VERIFY_OUT" | tail -2 | tr '\n' ' ')"
@@ -900,7 +988,7 @@ else
         manual_exit "The GPU is passed through, but Jellyfin isn't allowed to open $GPU_RENDER inside '$CONTAINER'. It needs to be in the group(s) that own the device (GID $GIDS)."
     fi
 fi
-if [ "$GPU_VENDOR" != nvidia ] && [ "$GPU_TONEMAP" != 1 ]; then
+if [ "$APP_KIND" = jellyfin ] && [ "$GPU_VENDOR" != nvidia ] && [ "$GPU_TONEMAP" != 1 ]; then
     if opencl_in_container; then
         GPU_TONEMAP=1
         if [ "$MOD_ADDED" = 1 ]; then ok "The OpenCL add-on is installed: full HDR tone mapping is available."
@@ -911,21 +999,39 @@ if [ "$GPU_VENDOR" != nvidia ] && [ "$GPU_TONEMAP" != 1 ]; then
 fi
 
 # ── 5. Transcoding settings ─────────────────────────────────────────────────
-# Dashboard > Playback > Transcoding is stored in encoding.xml in Jellyfin's
-# config directory ($JELLYFIN_CONFIG_DIR: /config/config in the official
-# image, /config in linuxserver's). The file is edited on the host through the
-# container's volume while Jellyfin is stopped (a running Jellyfin would
+# Both servers keep the transcoding page in encoding.xml in their config
+# folder: Jellyfin's $JELLYFIN_CONFIG_DIR (/config/config in the official
+# image, /config in linuxserver's), Emby's <programdata>/config (/config/config
+# in both Emby images). The folder is found on the host through the
+# container's volumes, so nothing has to run inside the container, and the
+# file is edited while the server is stopped (a running server would
 # overwrite it), changing only the hardware fields.
-step 5 "Updating Jellyfin's transcoding settings"
-CFG_IN=""
-for d in ${C_CFGDIR:+"$C_CFGDIR"} /config/config /config; do
-    docker exec "$CONTAINER" test -f "$d/system.xml" 2>/dev/null && { CFG_IN="$d"; break; }
-done
+step 5 "Updating $APP's transcoding settings"
+# host_path <path inside the container> -> the same path on the host
+host_path() {
+    python3 -c '
+import json, sys
+d = sys.argv[1].rstrip("/")
+best = None
+for m in json.loads(sys.argv[2]):
+    dst = m["dst"].rstrip("/")
+    if m["src"] and (d == dst or d.startswith(dst + "/")) and (best is None or len(dst) > len(best["dst"].rstrip("/"))):
+        best = m
+if best:
+    print(best["src"].rstrip("/") + d[len(best["dst"].rstrip("/")):])' "$1" "$C_MOUNTS"
+}
 settings_by_hand() {
     onoff() { [[ ",$GPU_ENC," == *,$1,* ]] && echo on || echo off; }
     echo ""
     warn "$1"
     echo ""
+    if [ "$APP_KIND" = emby ]; then
+        say "You can set these by hand in Emby's server settings, under Transcoding:"
+        printf '    %-44s %s\n' "Enable hardware acceleration when available" "Yes"
+        printf '    %-44s %s\n' "Enable hardware encoding" "on"
+        printf '    %-44s %s\n' "HDR tone mapping (Tone Mapping tab)" "hardware"
+        exit 1
+    fi
     say "You can set these by hand in Jellyfin under Dashboard > Playback > Transcoding:"
     printf '    %-26s %s\n' "Hardware acceleration" "$(accel_name "$GPU_ACCEL")"
     [ -n "$GPU_RENDER" ] && printf '    %-26s %s\n' "Device" "$GPU_RENDER"
@@ -937,27 +1043,19 @@ settings_by_hand() {
     printf '    %-26s %s\n' "Enable tone mapping" "$([ "$GPU_TONEMAP" = 1 ] && echo on || echo off)"
     exit 1
 }
-[ -n "$CFG_IN" ] || settings_by_hand "Couldn't find Jellyfin's config folder inside '$CONTAINER'."
-# Host path of that directory, from the container's mounts (longest match).
-CFG_HOST=$(CFG_IN="$CFG_IN" python3 -c '
-import json, os, sys
-d = os.environ["CFG_IN"].rstrip("/")
-best = None
-for m in json.loads(sys.argv[1]):
-    dst = m["dst"].rstrip("/")
-    if m["src"] and (d == dst or d.startswith(dst + "/")) and (best is None or len(dst) > len(best["dst"].rstrip("/"))):
-        best = m
-if best:
-    print(best["src"].rstrip("/") + d[len(best["dst"].rstrip("/")):])' "$C_MOUNTS")
-[ -n "$CFG_HOST" ] && [ -f "$CFG_HOST/system.xml" ] \
-    || settings_by_hand "Jellyfin's config folder ($CFG_IN) isn't on a volume this script can reach."
+CFG_HOST=""
+for d in ${C_CFGDIR:+"$C_CFGDIR"} /config/config /config; do
+    h=$(host_path "$d")
+    [ -n "$h" ] && [ -f "$h/system.xml" ] && { CFG_HOST="$h"; break; }
+done
+[ -n "$CFG_HOST" ] || settings_by_hand "Couldn't find $APP's config folder on a volume this script can reach."
 ENC_FILE="$CFG_HOST/encoding.xml"
 detail "Settings file: $ENC_FILE"
 
 # edit_encoding <in-file (may be missing)> <out-file> -> prints "now" and
 # "new" summaries; exit 1 when nothing would change.
 edit_encoding() {
-    ACCEL="$GPU_ACCEL" VENDOR="$GPU_VENDOR" RENDER="$GPU_RENDER" DEC="$GPU_DEC" ENC="$GPU_ENC" LP="$GPU_LP" \
+    APP_KIND="$APP_KIND" ACCEL="$GPU_ACCEL" VENDOR="$GPU_VENDOR" RENDER="$GPU_RENDER" DEC="$GPU_DEC" ENC="$GPU_ENC" LP="$GPU_LP" \
     HEVC10="$GPU_HEVC10" VP9_10="$GPU_VP9_10" REXT10="$GPU_REXT10" REXT12="$GPU_REXT12" TONEMAP="$GPU_TONEMAP" VPP="$GPU_VPP" \
     python3 - "$@" <<'PY'
 import os, sys, xml.etree.ElementTree as ET
@@ -1012,6 +1110,29 @@ def rows():
     r.append(("HDR tone mapping", (tm or "Off") if hw else "Off"))
     return r
 e = os.environ
+if e["APP_KIND"] == "emby":
+    # Emby: HardwareAccelerationMode 0 = No, 1 = Yes (Emby uses the codecs its
+    # own detection found), 2 = Advanced (a hand-picked codec list, kept as is).
+    # Tone mapping: EnableHardwareToneMapping on the GPU when supported;
+    # EnableSoftwareToneMapping (CPU) is left as the user set it.
+    MODES = {"0": "No", "1": "Yes (Emby picks the codecs)", "2": "Advanced (your own codec list)"}
+    def emby_rows():
+        mode = get("HardwareAccelerationMode") or "0"
+        hw_tm, sw_tm = on("EnableHardwareToneMapping"), on("EnableSoftwareToneMapping")
+        tm = "GPU, with CPU fallback" if hw_tm and sw_tm else "On the GPU" if hw_tm else "CPU only" if sw_tm else "Off"
+        return [("Hardware acceleration", MODES.get(mode, mode)),
+                ("Hardware encoding", "On" if on("EnableHardwareEncoding") else "Off"),
+                ("HDR tone mapping", tm)]
+    now = emby_rows()
+    if (get("HardwareAccelerationMode") or "0") != "2": put("HardwareAccelerationMode", "1")
+    put("EnableHardwareEncoding", True)
+    put("EnableHardwareToneMapping", True)
+    for (label, before), (_, after) in zip(now, emby_rows()):
+        print(f"{label}\t{before}\t{after}")
+    if not changed: sys.exit(1)
+    ET.indent(root, space="  ")
+    ET.ElementTree(root).write(out, encoding="utf-8", xml_declaration=True)
+    sys.exit(0)
 dec = [c for c in e["DEC"].split(",") if c]; enc = [c for c in e["ENC"].split(",") if c]; lp = [c for c in e["LP"].split(",") if c]
 now = rows()
 put("HardwareAccelerationType", e["ACCEL"])
@@ -1041,7 +1162,7 @@ PY
 
 NEW_ENC="$WORK_DIR/encoding.xml"
 plan=$(edit_encoding "$ENC_FILE" "$NEW_ENC" 2>"$WORK_DIR/enc.err"); rc=$?
-[ "$rc" -le 1 ] || settings_by_hand "Jellyfin's settings file couldn't be read: $(cat "$WORK_DIR/enc.err")"
+[ "$rc" -le 1 ] || settings_by_hand "$APP's settings file couldn't be read: $(cat "$WORK_DIR/enc.err")"
 CHANGED=0
 echo ""
 printf '    %s%-23s %-28s %s%s\n' "$D" "" "Now" "After" "$N"
@@ -1054,13 +1175,13 @@ while IFS=$'\t' read -r label before after; do
 done <<<"$plan"
 if [ "$rc" = 1 ]; then
     echo ""
-    ok "Jellyfin is already set up this way, so nothing needs changing."
+    ok "$APP is already set up this way, so nothing needs changing."
 else
-    confirm "Apply these settings? Jellyfin will be stopped for a few seconds while they're saved, and anything playing will stop. A backup of the old settings is kept." \
+    confirm "Apply these settings? $APP will be stopped for a few seconds while they're saved, and anything playing will stop. A backup of the old settings is kept." \
         || { echo ""; say "Okay, nothing was changed."; exit 0; }
     echo ""
     since=$(date +%s)
-    say "Stopping Jellyfin..."
+    say "Stopping $APP..."
     docker stop -t 60 "$CONTAINER" >/dev/null || die "Couldn't stop '$CONTAINER'. Nothing was changed."
     BACKUP=""
     if [ -f "$ENC_FILE" ]; then
@@ -1073,22 +1194,31 @@ else
     fi
     ok "Settings saved."
     [ -n "$BACKUP" ] && detail "Backup of the old settings: $BACKUP"
-    say "Starting Jellyfin..."
+    say "Starting $APP..."
     if ! docker start "$CONTAINER" >/dev/null; then
         [ -n "$BACKUP" ] && cat "$BACKUP" > "$ENC_FILE"
         docker start "$CONTAINER" >/dev/null
-        die "Jellyfin didn't start with the new settings, so ${BACKUP:+the old settings were put back and }it was started again."
+        die "$APP didn't start with the new settings, so ${BACKUP:+the old settings were put back and }it was started again."
     fi
     CHANGED=1
-    # Jellyfin logs "Startup complete" once it has loaded its configuration;
-    # a file it could not read would be reset to defaults, so read it back.
-    wait_for "Jellyfin to finish starting" 240 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q 'Startup complete'" \
-        || todo "Jellyfin hasn't finished starting after 4 minutes. Check its log with: docker logs $CONTAINER"
-    accel_now=$(python3 -c 'import sys, xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("HardwareAccelerationType") or "")' "$ENC_FILE" 2>/dev/null)
-    if [ "$accel_now" = "$GPU_ACCEL" ]; then
-        ok "Jellyfin is back up and using $(accel_name "$GPU_ACCEL")."
+    # The server logs $APP_READY once it has loaded its configuration; a file
+    # it could not read would be reset to defaults, so read it back.
+    wait_for "$APP to finish starting" 240 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q '$APP_READY'" \
+        || todo "$APP hasn't finished starting after 4 minutes. Check its log with: docker logs $CONTAINER"
+    if [ "$APP_KIND" = emby ]; then
+        mode_now=$(python3 -c 'import sys, xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("HardwareAccelerationMode") or "")' "$ENC_FILE" 2>/dev/null)
+        if [ "$mode_now" = 1 ] || [ "$mode_now" = 2 ]; then
+            ok "Emby is back up with hardware acceleration switched on."
+        else
+            todo "After restarting, Emby's hardware acceleration reads '${mode_now:-unknown}'. Set 'Enable hardware acceleration when available' to Yes in Emby's server settings under Transcoding."
+        fi
     else
-        todo "After restarting, Jellyfin's settings show '${accel_now:-unknown}' instead of '$GPU_ACCEL'. Set it in Dashboard > Playback > Transcoding."
+        accel_now=$(python3 -c 'import sys, xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("HardwareAccelerationType") or "")' "$ENC_FILE" 2>/dev/null)
+        if [ "$accel_now" = "$GPU_ACCEL" ]; then
+            ok "Jellyfin is back up and using $(accel_name "$GPU_ACCEL")."
+        else
+            todo "After restarting, Jellyfin's settings show '${accel_now:-unknown}' instead of '$GPU_ACCEL'. Set it in Dashboard > Playback > Transcoding."
+        fi
     fi
 fi
 
@@ -1097,20 +1227,28 @@ line="════════════════════════�
 echo ""
 echo "  ${G}${line}${N}"
 if [ "$CHANGED" = 1 ]; then
-    echo "   ${B}All done! Jellyfin now uses your GPU for transcoding.${N}"
+    echo "   ${B}All done! $APP now uses your GPU for transcoding.${N}"
 else
-    echo "   ${B}All good! Jellyfin was already using your GPU for transcoding.${N}"
+    echo "   ${B}All good! $APP was already set up to use your GPU.${N}"
 fi
 echo "  ${G}${line}${N}"
 printf '    %-9s %s\n' "GPU" "$GPU_PRETTY"
 printf '    %-9s %s\n' "Method" "$(accel_name "$GPU_ACCEL")"
-printf '    %-9s %s\n' "Decodes" "$(decode_summary)"
-printf '    %-9s %s\n' "Encodes" "$(codec_names "$GPU_ENC")"
-printf '    %-9s %s\n' "HDR" "$(gpu_tonemap_summary)"
+if [ "$APP_KIND" = emby ]; then
+    printf '    %-9s %s\n' "HDR" "Tone mapped on the GPU when it supports it"
+    echo ""
+    warn "Emby only uses the GPU with an Emby Premiere subscription. Without one, it keeps transcoding on the CPU."
+else
+    printf '    %-9s %s\n' "Decodes" "$(decode_summary)"
+    printf '    %-9s %s\n' "Encodes" "$(codec_names "$GPU_ENC")"
+    printf '    %-9s %s\n' "HDR" "$(gpu_tonemap_summary)"
+fi
 
 # Full HDR tone mapping needs OpenCL. linuxserver's image leaves Intel's
 # OpenCL runtime out and offers it as a mod (installed at container start).
-if [ "$GPU_VENDOR" = intel ] && [ "$GPU_TONEMAP" != 1 ]; then
+if [ "$APP_KIND" = emby ]; then
+    :   # Emby handles tone mapping with its own detection
+elif [ "$GPU_VENDOR" = intel ] && [ "$GPU_TONEMAP" != 1 ]; then
     echo ""
     echo "  ${B}${Y}💡 Tip: get full HDR tone mapping${N}"
     if [[ "$JELLYFIN_IMAGE" == *linuxserver/jellyfin* ]]; then
@@ -1147,7 +1285,12 @@ if [ "${#TODO_LIST[@]}" -gt 0 ]; then
 fi
 echo ""
 echo "  ${B}Check that it works:${N}"
-say "1. Play a video in Jellyfin and choose a lower quality (for example 720p) in the player."
-say "2. Open Dashboard > Activity, or Playback Info in the player: it should say it's transcoding with hardware acceleration."
-detail "Your settings are in Dashboard > Playback > Transcoding (reload the page if it was already open)."
+say "1. Play a video in $APP and choose a lower quality (for example 720p) in the player."
+if [ "$APP_KIND" = emby ]; then
+    say "2. Open Emby's dashboard while it plays: the stream's transcoding details should show a hardware codec."
+    detail "Your settings are in Emby's server settings under Transcoding (reload the page if it was already open)."
+else
+    say "2. Open Dashboard > Activity, or Playback Info in the player: it should say it's transcoding with hardware acceleration."
+    detail "Your settings are in Dashboard > Playback > Transcoding (reload the page if it was already open)."
+fi
 echo ""
