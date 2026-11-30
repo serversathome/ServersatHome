@@ -230,6 +230,10 @@ out = {
     "C_FILES": labels.get("com.docker.compose.project.config_files", ""),
     "C_ENVFILES": labels.get("com.docker.compose.project.environment_file", ""),
     "C_MOUNTS": json.dumps(mounts), "C_GIDLIST": env.get("GIDLIST", ""),
+    # The user Emby runs as: UID/GID in the official image (default 2),
+    # PUID/PGID in the linuxserver image (default 911).
+    "C_RUN_UID": env.get("UID") or env.get("PUID") or ("911" if "linuxserver" in cfg.get("Image", "") else "2"),
+    "C_RUN_GID": env.get("GID") or env.get("PGID") or ("911" if "linuxserver" in cfg.get("Image", "") else "2"),
 }
 for k, v in out.items():
     print(k + "=" + shlex.quote(str(v)))')
@@ -411,9 +415,18 @@ gid_comment() {  # "107 = /dev/dri/renderD128, 44 = /dev/dri/card0"
     for x in "${n[@]}"; do out+=("${x%%=*} = ${x#*=Access to }"); done
     local IFS=$'\x1f'; local j="${out[*]}"; echo "${j//$'\x1f'/, }"
 }
-gidlist_has_gpu() {  # 0 if every GPU GID is in the container's GIDLIST
+# gidlist_has_gpu -> 0 if every GPU GID is given to the container, through
+# GIDLIST (what Emby's docs describe) or group_add (which also works with the
+# official image in practice), so a setup that already works isn't changed.
+gidlist_has_gpu() {
     local g; IFS=, read -ra gs <<<"$GIDS"
-    for g in "${gs[@]}"; do [[ ",$C_GIDLIST," == *,$g,* ]] || return 1; done
+    for g in "${gs[@]}"; do [[ ",$C_GIDLIST,$C_GROUPS," == *,$g,* ]] || return 1; done
+}
+# Where the GPU groups come from, for the message after the check.
+gpu_groups_source() {
+    local g; IFS=, read -ra gs <<<"$GIDS"
+    for g in "${gs[@]}"; do [[ ",$C_GIDLIST," == *,$g,* ]] || { echo "group_add"; return; }; done
+    echo "GIDLIST"
 }
 manual_exit() {
     echo ""
@@ -587,7 +600,8 @@ PY
 
 step 4 "Giving $APP access to the GPU"
 if [ "$GPU_VENDOR" = nvidia ]; then HAS_GPU=$C_NVIDIA; else HAS_GPU=$C_DRI; fi
-# Official Emby image: the device alone isn't enough, GIDLIST needs the groups.
+# Official Emby image: the device alone isn't enough, Emby also needs the
+# groups (in GIDLIST or group_add).
 [ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && [ "$HAS_GPU" = 1 ] && ! gidlist_has_gpu && HAS_GPU=0
 GPU_CHANGED=0
 if [ "$HAS_GPU" = 1 ]; then ok "The container already has access to the GPU."; else say "The $APP container can't use the GPU yet."; fi
@@ -677,7 +691,7 @@ fi
 if [ "$GPU_VENDOR" = nvidia ]; then gpu_ok=$C_NVIDIA; else gpu_ok=$C_DRI; fi
 [ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && ! gidlist_has_gpu && gpu_ok=0
 if [ "$gpu_ok" = 1 ]; then
-    ok "The container is set up with the GPU$([ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && echo " and the right groups in GIDLIST"). Emby detects it when it starts."
+    ok "The container is set up with the GPU$([ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && echo " and the right groups in $(gpu_groups_source)"). Emby detects it when it starts."
 else
     manual_exit "The container still doesn't have the GPU set up after recreating it."
 fi
@@ -720,6 +734,37 @@ done
 [ -n "$CFG_HOST" ] || settings_by_hand "Couldn't find $APP's config folder on a volume this script can reach."
 ENC_FILE="$CFG_HOST/encoding.xml"
 detail "Settings file: $ENC_FILE"
+
+# Can Emby save this file? If it can't (e.g. it belongs to root), the
+# dashboard still shows your change but Emby can't write it, so the change
+# is lost at the next restart and this script reads the old value.
+# emby_can_write -> 0 if Emby's user can write the file; prints the owner.
+emby_can_write() {
+    python3 -c '
+import os, stat, sys
+path, uid, gid, extra = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+groups = {gid} | {int(g) for g in extra.split(",") if g.isdigit()}
+st = os.stat(path)
+print(f"{st.st_uid}:{st.st_gid} {stat.filemode(st.st_mode)}")
+ok = (uid == 0 or (st.st_uid == uid and st.st_mode & 0o200)
+      or (st.st_gid in groups and st.st_mode & 0o020) or st.st_mode & 0o002)
+sys.exit(0 if ok else 1)' "$1" "$C_RUN_UID" "$C_RUN_GID" "$C_GIDLIST,$C_GROUPS"
+}
+if [ -f "$ENC_FILE" ] && ! owner=$(emby_can_write "$ENC_FILE"); then
+    echo ""
+    warn "Emby can't save its transcoding settings: encoding.xml belongs to ${owner% *} (permissions ${owner#* }), but Emby runs as user $C_RUN_UID. Changes you make on Emby's Transcoding page show up but aren't saved, and are lost when Emby restarts. That also means the 'Now' column below may not match what the dashboard shows."
+    SYS_OWNER=$(stat -c '%u:%g' "$CFG_HOST/system.xml")
+    if confirm "Give encoding.xml the same owner as Emby's system.xml ($SYS_OWNER) so Emby can save it again?"; then
+        chown --reference="$CFG_HOST/system.xml" "$ENC_FILE" && chmod u+rw "$ENC_FILE" \
+            && ok "encoding.xml now belongs to $SYS_OWNER, like system.xml." \
+            || todo "Couldn't change the owner of $ENC_FILE. Run: chown $SYS_OWNER $ENC_FILE"
+        GPU_CHANGED=1
+        note "If you changed transcoding settings in Emby's dashboard recently, set them again after this script finishes: they were never saved."
+    else
+        OWNER_TODO="Emby can't save $ENC_FILE until its owner is fixed: chown $SYS_OWNER $ENC_FILE"
+        todo "$OWNER_TODO"
+    fi
+fi
 
 # edit_encoding <in-file (may be missing)> <out-file> -> prints "label<TAB>now<TAB>after"
 # rows; exit 1 when nothing would change.
@@ -801,10 +846,21 @@ else
     if [ -f "$ENC_FILE" ]; then
         BACKUP="$ENC_FILE.bak-$(date +%Y%m%d-%H%M%S)"
         cp -p "$ENC_FILE" "$BACKUP"
-        cat "$NEW_ENC" > "$ENC_FILE"          # cat > keeps the file's owner and mode
+        cat "$NEW_ENC" > "$ENC_FILE"          # cat > keeps the file's mode
     else
         cp "$NEW_ENC" "$ENC_FILE"
-        chown --reference="$CFG_HOST/system.xml" "$ENC_FILE"; chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
+        chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
+    fi
+    # Emby writes system.xml itself, so its owner is the user Emby saves as.
+    # Giving encoding.xml the same owner keeps Emby able to save it.
+    if chown --reference="$CFG_HOST/system.xml" "$ENC_FILE" && chmod u+rw "$ENC_FILE"; then
+        # The owner problem reported above (if any) is fixed now.
+        if [ -n "${OWNER_TODO:-}" ]; then
+            for i in "${!TODO_LIST[@]}"; do [ "${TODO_LIST[$i]}" = "$OWNER_TODO" ] && unset 'TODO_LIST[i]'; done
+            ok "encoding.xml now has the same owner as system.xml, so Emby can save it again."
+        fi
+    else
+        todo "Couldn't give $ENC_FILE the same owner as system.xml. Run: chown --reference=$CFG_HOST/system.xml $ENC_FILE"
     fi
     ok "Settings saved."
     [ -n "$BACKUP" ] && detail "Backup of the old settings: $BACKUP"
