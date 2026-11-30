@@ -230,6 +230,10 @@ out = {
     "C_FILES": labels.get("com.docker.compose.project.config_files", ""),
     "C_ENVFILES": labels.get("com.docker.compose.project.environment_file", ""),
     "C_MOUNTS": json.dumps(mounts), "C_GIDLIST": env.get("GIDLIST", ""),
+    # The user Emby runs as: UID/GID in the official image (default 2),
+    # PUID/PGID in the linuxserver image (default 911).
+    "C_RUN_UID": env.get("UID") or env.get("PUID") or ("911" if "linuxserver" in cfg.get("Image", "") else "2"),
+    "C_RUN_GID": env.get("GID") or env.get("PGID") or ("911" if "linuxserver" in cfg.get("Image", "") else "2"),
 }
 for k, v in out.items():
     print(k + "=" + shlex.quote(str(v)))')
@@ -730,6 +734,35 @@ done
 [ -n "$CFG_HOST" ] || settings_by_hand "Couldn't find $APP's config folder on a volume this script can reach."
 ENC_FILE="$CFG_HOST/encoding.xml"
 detail "Settings file: $ENC_FILE"
+
+# Can Emby save this file? If it can't (e.g. it belongs to root), the
+# dashboard still shows your change but Emby can't write it, so the change
+# is lost at the next restart and this script reads the old value.
+# emby_can_write -> 0 if Emby's user can write the file; prints the owner.
+emby_can_write() {
+    python3 -c '
+import os, stat, sys
+path, uid, gid, extra = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+groups = {gid} | {int(g) for g in extra.split(",") if g.isdigit()}
+st = os.stat(path)
+print(f"{st.st_uid}:{st.st_gid} {stat.filemode(st.st_mode)}")
+ok = (uid == 0 or (st.st_uid == uid and st.st_mode & 0o200)
+      or (st.st_gid in groups and st.st_mode & 0o020) or st.st_mode & 0o002)
+sys.exit(0 if ok else 1)' "$1" "$C_RUN_UID" "$C_RUN_GID" "$C_GIDLIST,$C_GROUPS"
+}
+if [ -f "$ENC_FILE" ] && ! owner=$(emby_can_write "$ENC_FILE"); then
+    echo ""
+    warn "Emby can't save its transcoding settings: encoding.xml belongs to ${owner% *} (permissions ${owner#* }), but Emby runs as user $C_RUN_UID. Changes you make on Emby's Transcoding page show up but aren't saved, and are lost when Emby restarts. That also means the 'Now' column below may not match what the dashboard shows."
+    if confirm "Give encoding.xml to Emby's user ($C_RUN_UID:$C_RUN_GID) so Emby can save it again?"; then
+        chown "$C_RUN_UID:$C_RUN_GID" "$ENC_FILE" && chmod u+rw,g+rw "$ENC_FILE" \
+            && ok "encoding.xml now belongs to $C_RUN_UID:$C_RUN_GID." \
+            || todo "Couldn't change the owner of $ENC_FILE. Run: chown $C_RUN_UID:$C_RUN_GID $ENC_FILE"
+        GPU_CHANGED=1
+        note "If you changed transcoding settings in Emby's dashboard recently, set them again after this script finishes: they were never saved."
+    else
+        todo "Emby can't save $ENC_FILE until its owner is fixed: chown $C_RUN_UID:$C_RUN_GID $ENC_FILE"
+    fi
+fi
 
 # edit_encoding <in-file (may be missing)> <out-file> -> prints "label<TAB>now<TAB>after"
 # rows; exit 1 when nothing would change.
