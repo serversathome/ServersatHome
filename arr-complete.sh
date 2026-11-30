@@ -21,12 +21,11 @@
 #        qBittorrent -> Radarr -> Sonarr -> Trawl -> Prowlarr
 #        -> Profilarr -> Jellyfin -> Seerr -> Bazarr -> Qui -> Tracearr -> Dockge
 #
-#   Along the way it detects a GPU (NVIDIA, Intel or AMD, dedicated or
-#   integrated), measures what it can decode and encode with Jellyfin's own
-#   ffmpeg, passes it into the Jellyfin stack and switches Jellyfin to
-#   hardware transcoding with exactly those capabilities. No GPU: software
-#   transcoding, as before. (Already have Jellyfin running? The same GPU
-#   setup on its own is jellyfin-hw-transcoding.sh.)
+#   At the end it downloads and runs jellyfin-hw-transcoding.sh from this
+#   repository: it detects the GPU (NVIDIA, Intel or AMD), tests what it can
+#   decode and encode, adds the GPU to the Jellyfin stack and sets Jellyfin's
+#   hardware transcoding to match. That script is the one place the GPU
+#   setup is maintained; it also runs on its own for an existing Jellyfin.
 #
 # Every step is idempotent (safe to re-run) and isolated: a step that cannot be
 # completed prints what to finish in the UI and the rest still runs.
@@ -312,281 +311,9 @@ echo "Containers will use timezone $TZ_VALUE."
 # Dozzle runs as 568:568 and must join it to see containers.
 DOCKER_GID=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || echo 999)
 
-# ── GPU for Jellyfin transcoding ────────────────────────────────────────────
-# Decided here because it shapes the Jellyfin compose file. What the GPU can
-# actually decode and encode is measured right after (see below) with
-# Jellyfin's own ffmpeg in a throwaway container; the Jellyfin step applies it.
-#   NVIDIA : needs the TrueNAS NVIDIA driver (Apps > Settings) for nvidia-smi
-#            and the container runtime to exist; the card is passed with the
-#            container toolkit.
-#   Intel / AMD : the render node under /dev/dri is passed through, plus the
-#            groups that own it, since Jellyfin runs as 568.
-# Preference when several are present: NVIDIA, then Intel, then AMD.
-GPU_VENDOR="none"; GPU_NAME=""; GPU_RENDER=""; GPU_NOTE=""
-detect_gpu() {
-    local node vendor dev
-    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
-        GPU_VENDOR="nvidia"
-        GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
-        return 0
-    fi
-    if lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -qi nvidia; then
-        GPU_NOTE="An NVIDIA GPU is in the PCI list but its driver is not loaded: turn on 'Install NVIDIA Drivers' under Apps > Settings in the TrueNAS UI and re-run this script. Jellyfin uses software transcoding until then."
-    fi
-    for node in /sys/class/drm/renderD*; do
-        [ -r "$node/device/vendor" ] || continue
-        vendor=$(cat "$node/device/vendor")
-        case "$vendor" in
-            0x8086) GPU_VENDOR="intel"; GPU_RENDER="/dev/dri/${node##*/}"; break ;;
-            0x1002) [ "$GPU_VENDOR" = "none" ] && { GPU_VENDOR="amd"; GPU_RENDER="/dev/dri/${node##*/}"; } ;;
-        esac
-    done
-    if [ "$GPU_VENDOR" != "none" ] && [ ! -c "$GPU_RENDER" ]; then
-        GPU_NOTE="render node $GPU_RENDER is not a character device; cannot pass it to Jellyfin"
-        GPU_VENDOR="none"
-    fi
-    if [ "$GPU_VENDOR" != "none" ]; then
-        dev=$(basename "$(readlink -f "/sys/class/drm/${GPU_RENDER##*/}/device" 2>/dev/null)" 2>/dev/null)
-        GPU_NAME=$(lspci -s "$dev" 2>/dev/null | sed 's/^[0-9a-f:.]* [^:]*: //' | head -1)
-        [ -z "$GPU_NOTE" ] || GPU_NOTE="an NVIDIA GPU is also present but its driver is not loaded (Apps > Settings > Install NVIDIA Drivers); the ${GPU_VENDOR^^} GPU is used instead"
-    fi
-}
-detect_gpu
-# Say what was looked at and what came of it, so a software-only result is
-# never a mystery (VM without passthrough, missing driver, no GPU at all).
-info "GPU for Jellyfin hardware transcoding"
-GPU_DRI_NODES=$(find /dev/dri -maxdepth 1 -name 'card*' -o -name 'renderD*' 2>/dev/null | sed 's|.*/||' | sort | tr '\n' ' ')
-GPU_DISPLAYS=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | sed 's/^/      /')
-echo "    Checked: nvidia-smi, render nodes under /dev/dri, PCI display adapters"
-echo "    /dev/dri: ${GPU_DRI_NODES:-(absent)}"
-echo "    Display adapters (lspci):"; echo "${GPU_DISPLAYS:-      (none listed)}"
-case "$GPU_VENDOR" in
-    none)
-        echo "    Result: no usable GPU; Jellyfin will transcode in software."
-        if [ -n "$GPU_DISPLAYS" ] && ! printf '%s\n' "$GPU_DISPLAYS" | grep -viE '1234:1111|qemu|bochs|virtio|vmware|hyper-v|microsoft corporation|red hat' | grep -q .; then
-            echo "    Every display adapter is a virtual one, so TrueNAS is running in a VM and the"
-            echo "    physical GPU has not been passed through. Pass it to the VM (PCI passthrough; a"
-            echo "    renderD* node then appears under /dev/dri) and re-run this script."
-        elif [[ "$GPU_DRI_NODES" == *card* ]]; then
-            echo "    A display device exists but no renderD* node: its driver is not loaded or the GPU"
-            echo "    has no video engine Jellyfin can use."
-        fi
-        [ -n "$GPU_NOTE" ] && echo "    $GPU_NOTE"
-        ;;
-    nvidia) echo "    Result: NVIDIA ${GPU_NAME:-GPU} (NVENC/NVDEC)${GPU_NOTE:+; note: $GPU_NOTE}" ;;
-    *)      echo "    Result: ${GPU_VENDOR^^} ${GPU_NAME:-GPU} via $GPU_RENDER${GPU_NOTE:+; note: $GPU_NOTE}" ;;
-esac
-
-# What can the GPU really decode and encode? Hardware varies too much for a
-# model table, so it is measured with Jellyfin's own ffmpeg in a one-off
-# container (docker run --rm: nothing stays behind except the Jellyfin image,
-# which the stack needs anyway):
-#   Intel / AMD : vainfo lists the VA-API profiles (VLD = decode, EncSlice =
-#                 encode, EncSliceLP = Intel low-power encode); ffmpeg then
-#                 checks QSV (Intel) and OpenCL (HDR tone mapping), runs a
-#                 real encode per codec, normal and low-power, and tries the
-#                 driver's own HDR10 tone mapping (VPP) on a generated clip.
-#   NVIDIA      : ffmpeg encodes a test pattern with h264/hevc/av1_nvenc and
-#                 decodes generated clips with the *_cuvid decoders (NVDEC),
-#                 including 10-bit HEVC and VP9.
-# Results feed the Jellyfin step. If the container cannot even reach the GPU
-# (missing NVIDIA runtime, odd permissions), the stack is written without GPU
-# passthrough rather than failing to start.
-GPU_ACCEL=""; GPU_DEC=""; GPU_ENC=""; GPU_HEVC10=0; GPU_VP9_10=0; GPU_REXT10=0; GPU_REXT12=0; GPU_LP=""; GPU_TONEMAP=0; GPU_VPP=0; GPU_DRIVER=""
+# Jellyfin's image. GPU transcoding is set up at the end of the run by
+# jellyfin-hw-transcoding.sh, which also adds the GPU to the Jellyfin stack.
 JELLYFIN_IMAGE="lscr.io/linuxserver/jellyfin:latest"
-PROBE_VAAPI=$(cat <<'EOF'
-set +e
-FF=/usr/lib/jellyfin-ffmpeg/ffmpeg; VI=/usr/lib/jellyfin-ffmpeg/vainfo
-[ -x "$VI" ] || VI=$(command -v vainfo)
-timeout 60 "$VI" --display drm --device "$RENDER" 2>&1 | sed 's/^/vainfo: /'
-QSV=0
-timeout 60 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -init_hw_device qsv=qs@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1 && { echo qsv=1; QSV=1; }
-timeout 60 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -init_hw_device opencl=ocl@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1 && echo opencl=1
-# Real encodes, with the rate control Jellyfin uses (VBR). vainfo lists an
-# encoder profile whether or not it works: low-power (VDEnc) encoding on
-# older Intel generations needs the i915 HuC firmware, and only an actual
-# encode shows whether it is there.
-enc_test() {  # enc_test <h264|hevc|av1> <low_power 0|1>
-    if [ "$QSV" = 1 ]; then
-        timeout 90 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -init_hw_device qsv=qs@va -filter_hw_device qs \
-            -f lavfi -i "testsrc2=s=320x240:r=25:d=0.4" -vf "format=nv12,hwupload=extra_hw_frames=64" \
-            -c:v "${1}_qsv" -preset veryfast -low_power "$2" -b:v 2M -maxrate 2M -bufsize 4M -f null - >/dev/null 2>&1
-    else
-        timeout 90 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -filter_hw_device va \
-            -f lavfi -i "testsrc2=s=320x240:r=25:d=0.4" -vf "format=nv12,hwupload" \
-            -c:v "${1}_vaapi" -low_power "$2" -b:v 2M -maxrate 2M -f null - >/dev/null 2>&1
-    fi
-}
-for c in h264 hevc av1; do
-    if enc_test "$c" 0; then echo "encok_$c=1"; else echo "encfail_$c=1"; fi
-    enc_test "$c" 1 && echo "lpok_$c=1"
-done
-# Driver (VPP) tone mapping: tonemap_vaapi needs a real HDR10 input with
-# mastering-display metadata, so make a tiny one with libx265 first. This is
-# the filter chain Jellyfin uses for "Enable VPP Tone mapping".
-T=$(mktemp -d)
-if timeout 90 "$FF" -v error -y -f lavfi -i "testsrc2=s=320x240:r=25:d=0.4" -pix_fmt yuv420p10le -c:v libx265 \
-     -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc \
-     -x265-params "log-level=none:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400" \
-     "$T/hdr10.mp4" >/dev/null 2>&1; then
-    timeout 60 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi \
-        -i "$T/hdr10.mp4" -vf "tonemap_vaapi=format=nv12:p=bt709:t=bt709:m=bt709" -f null - >/dev/null 2>&1 && echo vpp_tonemap=1
-else echo vpp_untested=1; fi
-rm -rf "$T"; exit 0
-EOF
-)
-PROBE_NVIDIA=$(cat <<'EOF'
-set +e
-FF=/usr/lib/jellyfin-ffmpeg/ffmpeg; T=$(mktemp -d); cd "$T" || exit 1
-SRC="-f lavfi -i testsrc2=s=320x240:r=25:d=0.4"
-enc() { timeout 60 "$FF" -v error -y $SRC -c:v "$1" -f null - >/dev/null 2>&1; }
-mk()  { local f="$1"; shift; timeout 90 "$FF" -v error -y $SRC "$@" "$f" >/dev/null 2>&1 && [ -s "$f" ]; }
-dec() { timeout 60 "$FF" -v error -c:v "$1" -i "$2" -f null - >/dev/null 2>&1; }
-for c in h264 hevc av1; do enc "${c}_nvenc" && echo "enc_$c=1"; done
-mk h264.mp4 -c:v libx264 -pix_fmt yuv420p && dec h264_cuvid h264.mp4 && echo dec_h264=1
-mk hevc.mp4 -c:v libx265 -pix_fmt yuv420p -x265-params log-level=none && dec hevc_cuvid hevc.mp4 && echo dec_hevc=1
-mk hevc10.mp4 -c:v libx265 -pix_fmt yuv420p10le -x265-params log-level=none && dec hevc_cuvid hevc10.mp4 && echo dec_hevc10=1
-mk vp9.webm -c:v libvpx-vp9 -pix_fmt yuv420p && dec vp9_cuvid vp9.webm && echo dec_vp9=1
-mk vp9_10.webm -c:v libvpx-vp9 -pix_fmt yuv420p10le -profile:v 2 && dec vp9_cuvid vp9_10.webm && echo dec_vp9_10=1
-mk vp8.webm -c:v libvpx -pix_fmt yuv420p && dec vp8_cuvid vp8.webm && echo dec_vp8=1
-mk mpeg2.mpg -c:v mpeg2video -pix_fmt yuv420p && dec mpeg2_cuvid mpeg2.mpg && echo dec_mpeg2video=1
-if mk av1.mkv -c:v libsvtav1 -pix_fmt yuv420p -preset 12 || mk av1.mkv -c:v libaom-av1 -pix_fmt yuv420p -cpu-used 8; then
-    dec av1_cuvid av1.mkv && echo dec_av1=1
-else echo av1_untested=1; fi
-rm -rf "$T"; exit 0
-EOF
-)
-gpu_tonemap_summary() {
-    if [ "$GPU_TONEMAP" = 1 ] && [ "$GPU_VPP" = 1 ]; then echo "on (OpenCL, plus Intel VPP for HDR10)"
-    elif [ "$GPU_TONEMAP" = 1 ]; then echo "on (OpenCL/CUDA)"
-    elif [ "$GPU_VPP" = 1 ]; then echo "HDR10 only, via the Intel driver (VPP); no OpenCL runtime in this image, so HLG/Dolby Vision are not tone mapped"
-    else echo "off (no OpenCL runtime in this image and no driver tone mapping)"; fi
-}
-probe_gpu() {
-    local out
-    echo "    Measuring what the $GPU_VENDOR GPU can decode/encode with Jellyfin's ffmpeg in a throwaway container"
-    echo "    (docker run --rm $JELLYFIN_IMAGE; nothing stays behind except the image, which the stack needs anyway)..."
-    case "$GPU_VENDOR" in
-        nvidia) out=$(timeout 900 docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all --entrypoint /bin/bash "$JELLYFIN_IMAGE" -c "$PROBE_NVIDIA" 2>&1) ;;
-        *)      out=$(timeout 900 docker run --rm --device /dev/dri:/dev/dri -e RENDER="$GPU_RENDER" --entrypoint /bin/bash "$JELLYFIN_IMAGE" -c "$PROBE_VAAPI" 2>&1) ;;
-    esac
-    local rc=$?
-    if [ $rc -ne 0 ]; then
-        GPU_NOTE="GPU probe container failed (exit $rc): $(printf '%s' "$out" | grep -v '^vainfo:' | tail -2 | tr '\n' ' '). Jellyfin runs without the GPU."
-        GPU_VENDOR="none"; return 1
-    fi
-    local parsed
-    parsed=$(printf '%s\n' "$out" | VENDOR="$GPU_VENDOR" python3 -c '
-import json, os, re, sys
-lines = sys.stdin.read().splitlines()
-flags = {l.split("=")[0]: 1 for l in lines if re.fullmatch(r"[a-z0-9_]+=1", l)}
-dec, enc, lp = [], [], []
-hevc10 = vp9_10 = rext10 = rext12 = 0
-driver = ""
-if os.environ["VENDOR"] == "nvidia":
-    dec = [c for c in ("h264", "hevc", "vp8", "vp9", "av1", "mpeg2video") if flags.get("dec_" + c)]
-    if "h264" in dec: dec.append("vc1")            # NVDEC has decoded VC-1 on every generation that has NVDEC
-    if "av1_untested" in flags and flags.get("enc_av1"): dec.append("av1")   # AV1 encode implies AV1 decode
-    enc = [c for c in ("h264", "hevc", "av1") if flags.get("enc_" + c)]
-    hevc10, vp9_10 = flags.get("dec_hevc10", 0), flags.get("dec_vp9_10", 0)
-else:
-    for l in lines:
-        m = re.match(r"vainfo:\s*VAProfile(\S+)\s*:\s*VAEntrypoint(\S+)", l)
-        dm = re.search(r"vainfo:.*Driver version:\s*(.*)", l)
-        if dm: driver = dm.group(1).strip()
-        if not m: continue
-        prof, ep = m.groups()
-        if ep == "VLD":
-            if prof.startswith("H264"): dec.append("h264")
-            elif prof in ("HEVCMain", "HEVCMain10"): dec.append("hevc"); hevc10 |= prof == "HEVCMain10"
-            elif prof.startswith("HEVC"): rext10 |= prof in ("HEVCMain422_10", "HEVCMain444", "HEVCMain444_10"); rext12 |= prof in ("HEVCMain12", "HEVCMain422_12", "HEVCMain444_12")
-            elif prof in ("VP9Profile0", "VP9Profile2"): dec.append("vp9"); vp9_10 |= prof == "VP9Profile2"
-            elif prof == "AV1Profile0": dec.append("av1")
-            elif prof.startswith("MPEG2"): dec.append("mpeg2video")
-            elif prof.startswith("VC1"): dec.append("vc1")
-            elif prof.startswith("VP8"): dec.append("vp8")
-        elif ep in ("EncSlice", "EncSliceLP"):
-            c = "h264" if prof.startswith("H264") else "hevc" if prof == "HEVCMain" else "av1" if prof == "AV1Profile0" else None
-            if c:
-                enc.append(c)
-                if ep == "EncSliceLP": lp.append(c)
-dedupe = lambda xs: sorted(set(xs), key=["h264", "hevc", "mpeg2video", "vc1", "vp8", "vp9", "av1"].index)
-notes = []
-if os.environ["VENDOR"] != "nvidia":
-    # The driver lists a profile; the test encode decides.
-    for c in dedupe(enc):
-        if flags.get("encfail_" + c):
-            notes.append(c + " encode is listed by the driver but a test encode failed; hardware " + c + " encoding stays off")
-    bad_lp = [c for c in dedupe(lp) if not flags.get("lpok_" + c)]
-    if bad_lp:
-        notes.append("low-power " + "/".join(bad_lp) + " encoding is listed by the driver but a test encode failed (i915 HuC firmware not loaded?); the normal encoder is used instead")
-    enc = [c for c in enc if not flags.get("encfail_" + c)]
-    lp = [c for c in lp if flags.get("lpok_" + c)]
-print(json.dumps({"dec": dedupe(dec), "enc": dedupe(enc), "lp": dedupe(lp), "hevc10": int(bool(hevc10)), "vp9_10": int(bool(vp9_10)),
-                  "rext10": int(bool(rext10)), "rext12": int(bool(rext12)), "qsv": flags.get("qsv", 0), "opencl": flags.get("opencl", 0),
-                  "vpp": flags.get("vpp_tonemap", 0), "driver": driver, "notes": notes}))')
-    GPU_DEC=$(printf '%s' "$parsed" | jpy "','.join(d['dec'])")
-    GPU_ENC=$(printf '%s' "$parsed" | jpy "','.join(d['enc'])")
-    GPU_LP=$(printf '%s' "$parsed" | jpy "','.join(d['lp'])")
-    GPU_HEVC10=$(printf '%s' "$parsed" | jpy "d['hevc10']"); GPU_VP9_10=$(printf '%s' "$parsed" | jpy "d['vp9_10']")
-    GPU_REXT10=$(printf '%s' "$parsed" | jpy "d['rext10']"); GPU_REXT12=$(printf '%s' "$parsed" | jpy "d['rext12']")
-    GPU_DRIVER=$(printf '%s' "$parsed" | jpy "d['driver']")
-    local note
-    while IFS= read -r note; do [ -n "$note" ] && warn "GPU: $note"; done < <(printf '%s' "$parsed" | jpy "'\n'.join(d['notes'])")
-    if [ -z "$GPU_DEC" ] && [ -z "$GPU_ENC" ]; then
-        GPU_NOTE="The $GPU_VENDOR GPU exposed no decoders or encoders to Jellyfin's ffmpeg${GPU_DRIVER:+ (driver: $GPU_DRIVER)}; Jellyfin runs without it. Probe output: $(printf '%s' "$out" | tail -3 | tr '\n' ' ')"
-        GPU_VENDOR="none"; return 1
-    fi
-    case "$GPU_VENDOR" in
-        nvidia) GPU_ACCEL="nvenc"; GPU_TONEMAP=1 ;;   # CUDA tone mapping is available wherever NVENC is
-        intel)  if [ "$(printf '%s' "$parsed" | jpy "d['qsv']")" = "1" ]; then GPU_ACCEL="qsv"; else GPU_ACCEL="vaapi"; fi
-                GPU_TONEMAP=$(printf '%s' "$parsed" | jpy "d['opencl']"); GPU_VPP=$(printf '%s' "$parsed" | jpy "d['vpp']") ;;
-        amd)    GPU_ACCEL="vaapi"; GPU_TONEMAP=$(printf '%s' "$parsed" | jpy "d['opencl']") ;;
-    esac
-    local tenbit=""
-    [ "$GPU_HEVC10" = 1 ] && tenbit+=", 10-bit HEVC"
-    [ "$GPU_VP9_10" = 1 ] && tenbit+=", 10-bit VP9"
-    [ "$GPU_REXT10" = 1 ] && tenbit+=", HEVC RExt 10-bit"
-    [ "$GPU_REXT12" = 1 ] && tenbit+=", HEVC RExt 12-bit"
-    ok "GPU probe finished. The throwaway container found:"
-    [ -n "$GPU_DRIVER" ] && echo "      driver:            $GPU_DRIVER"
-    echo "      hardware decode:   ${GPU_DEC:-none}${tenbit}"
-    echo "      hardware encode:   ${GPU_ENC:-none}${GPU_LP:+ (Intel low-power: $GPU_LP)}"
-    echo "      acceleration:      $GPU_ACCEL"
-    echo "      HDR tone mapping:  $(gpu_tonemap_summary)"
-    echo "    These settings are applied to Jellyfin in step 7."
-}
-[ "$GPU_VENDOR" = "none" ] || probe_gpu || warn "$GPU_NOTE"
-echo ""
-
-# Compose fragments for the Jellyfin stack (already indented for the file).
-JELLYFIN_GPU_ENV=""
-JELLYFIN_GPU_BLOCK=""
-case "$GPU_VENDOR" in
-    intel|amd)
-        render_gid=$(stat -c '%g' "$GPU_RENDER")
-        # The card node of the same device (its group is usually "video").
-        card_node=$(find "/sys/class/drm/${GPU_RENDER##*/}/device/drm" -maxdepth 1 -name 'card*' 2>/dev/null | head -1)
-        video_gid=$(stat -c '%g' "/dev/dri/${card_node##*/}" 2>/dev/null || echo "$render_gid")
-        JELLYFIN_GPU_BLOCK="    devices:
-      - /dev/dri:/dev/dri
-    group_add:
-      - \"$render_gid\""
-        [ "$video_gid" != "$render_gid" ] && JELLYFIN_GPU_BLOCK+="
-      - \"$video_gid\""
-        ;;
-    nvidia)
-        JELLYFIN_GPU_ENV="      - NVIDIA_VISIBLE_DEVICES=all
-      - NVIDIA_DRIVER_CAPABILITIES=all"
-        JELLYFIN_GPU_BLOCK="    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]"
-        ;;
-esac
 
 # ── Layout ──────────────────────────────────────────────────────────────────
 # configs/<app>: one dataset per app. Seerr is the exception: its container
@@ -857,7 +584,14 @@ services:
       - "$MEDIA_PATH:/media"
 EOF
 
-# The GPU lines come from the detection above (empty when there is no GPU).
+# The base file, without GPU lines: jellyfin-hw-transcoding.sh adds what this
+# host's GPU needs at the end of the run. On a re-run, a Jellyfin stack that
+# already has GPU settings (from that script or an older version of this one)
+# is kept as it is, so they aren't removed and added back every time.
+JELLYFIN_COMPOSE="$STACKS_PATH/jellyfin/compose.yaml"
+if [ -f "$JELLYFIN_COMPOSE" ] && grep -qE '/dev/dri|runtime: *nvidia|driver: *nvidia|jellyfin-opencl-intel' "$JELLYFIN_COMPOSE"; then
+    ok "stacks/jellyfin/compose.yaml kept as it is: it already has GPU settings"
+else
 write_stack jellyfin <<EOF
 services:
   jellyfin:
@@ -867,15 +601,14 @@ services:
       - PUID=568
       - PGID=568
       - TZ=$TZ_VALUE
-$JELLYFIN_GPU_ENV
     ports:
       - '8096:8096'
     restart: unless-stopped
     volumes:
       - "$CONFIGS_PATH/jellyfin:/config"
       - "$MEDIA_PATH:/media"
-$JELLYFIN_GPU_BLOCK
 EOF
+fi
 
 # A function, because the forwarded port is only asked when launching: the
 # stack is written now with the saved port and rewritten if it changes.
@@ -2135,76 +1868,6 @@ configure_jellyfin() {
     jf_add_library "Movies"   movies  /media/movies
     jf_add_library "TV Shows" tvshows /media/tv
     jellyfin_connect_arrs
-    jellyfin_configure_transcoding
-}
-
-# Hardware transcoding (Dashboard > Playback > Transcoding), from the probe
-# at the top of the script. Jellyfin keeps the whole encoding configuration
-# as one object: read it, change only the hardware fields, write it back.
-jellyfin_configure_transcoding() {
-    local cfg body accel_now
-    cfg=$(jf_api GET /System/Configuration/encoding)
-    http_ok || { todo "Jellyfin: could not read the encoding settings (HTTP $(http_code)); check Dashboard > Playback > Transcoding."; return 1; }
-    if [ "$GPU_VENDOR" = "none" ]; then
-        # The stack was just written without GPU passthrough, so hardware
-        # settings left over from an earlier run would fail every transcode.
-        accel_now=$(printf '%s' "$cfg" | jpy "d.get('HardwareAccelerationType')")
-        if [ -n "$accel_now" ] && [ "$accel_now" != "none" ]; then
-            body=$(printf '%s' "$cfg" | jpy "dict(d, HardwareAccelerationType='none', EnableHardwareEncoding=False, HardwareDecodingCodecs=[])")
-            jf_api POST /System/Configuration/encoding "$body" >/dev/null
-            if http_ok; then todo "Jellyfin: no usable GPU on this run, so the '$accel_now' transcoding settings from an earlier run were switched back to software (the container no longer has the device). Re-run once the GPU is back.${GPU_NOTE:+ ($GPU_NOTE)}"
-            else todo "Jellyfin: no usable GPU on this run, but the '$accel_now' transcoding settings from an earlier run are still active and could not be reset (HTTP $(http_code)); set Hardware acceleration to None in Dashboard > Playback > Transcoding.${GPU_NOTE:+ ($GPU_NOTE)}"; fi
-        else
-            ok "Jellyfin: no usable GPU; software transcoding${GPU_NOTE:+ ($GPU_NOTE)}"
-        fi
-        return 0
-    fi
-    body=$(printf '%s' "$cfg" | ACCEL="$GPU_ACCEL" VENDOR="$GPU_VENDOR" RENDER="$GPU_RENDER" DEC="$GPU_DEC" ENC="$GPU_ENC" LP="$GPU_LP" \
-        HEVC10="$GPU_HEVC10" VP9_10="$GPU_VP9_10" REXT10="$GPU_REXT10" REXT12="$GPU_REXT12" TONEMAP="$GPU_TONEMAP" VPP="$GPU_VPP" python3 -c '
-import json, os, sys
-d = json.load(sys.stdin)
-e = os.environ
-dec = [c for c in e["DEC"].split(",") if c]; enc = [c for c in e["ENC"].split(",") if c]; lp = [c for c in e["LP"].split(",") if c]
-d["HardwareAccelerationType"] = e["ACCEL"]
-d["HardwareDecodingCodecs"] = dec
-d["EnableDecodingColorDepth10Hevc"] = e["HEVC10"] == "1" and "hevc" in dec
-d["EnableDecodingColorDepth10Vp9"] = e["VP9_10"] == "1" and "vp9" in dec
-d["EnableDecodingColorDepth10HevcRext"] = e["REXT10"] == "1"
-d["EnableDecodingColorDepth12HevcRext"] = e["REXT12"] == "1"
-d["EnableHardwareEncoding"] = "h264" in enc
-d["AllowHevcEncoding"] = "hevc" in enc
-d["AllowAv1Encoding"] = "av1" in enc
-d["EnableTonemapping"] = e["TONEMAP"] == "1"
-d["EnableVppTonemapping"] = e["VENDOR"] == "intel" and e["VPP"] == "1"
-d["PreferSystemNativeHwDecoder"] = True
-d["EnableEnhancedNvdecDecoder"] = e["VENDOR"] == "nvidia"
-d["EnableIntelLowPowerH264HwEncoder"] = e["VENDOR"] == "intel" and "h264" in lp
-d["EnableIntelLowPowerHevcHwEncoder"] = e["VENDOR"] == "intel" and "hevc" in lp
-if e["VENDOR"] in ("intel", "amd"):
-    d["VaapiDevice"] = e["RENDER"]
-if e["VENDOR"] == "intel":
-    d["QsvDevice"] = e["RENDER"]
-print(json.dumps(d))')
-    [ -n "$body" ] || { todo "Jellyfin: could not build the encoding settings from what the server returned; set $GPU_ACCEL transcoding in Dashboard > Playback > Transcoding."; return 1; }
-    jf_api POST /System/Configuration/encoding "$body" >/dev/null
-    http_ok || { todo "Jellyfin: saving the encoding settings returned HTTP $(http_code); set $GPU_ACCEL transcoding in Dashboard > Playback > Transcoding."; return 1; }
-    # Read it back: the server answers 204 before anything is checked, so the
-    # only proof is what it reports afterwards.
-    local readback
-    readback=$(jf_api GET /System/Configuration/encoding)
-    accel_now=$(printf '%s' "$readback" | jpy "d.get('HardwareAccelerationType')")
-    if [ "$accel_now" = "$GPU_ACCEL" ]; then
-        ok "Jellyfin: hardware transcoding set to $GPU_ACCEL (${GPU_NAME:-$GPU_VENDOR}): decode [${GPU_DEC:-none}], encode [${GPU_ENC:-none}], HDR tone mapping $(gpu_tonemap_summary)"
-        echo "    Jellyfin reports: $(printf '%s' "$readback" | jpy "f\"acceleration={d.get('HardwareAccelerationType')}, device={d.get('QsvDevice') or d.get('VaapiDevice')}, decode={','.join(d.get('HardwareDecodingCodecs') or [])}, hw encode={d.get('EnableHardwareEncoding')}, HEVC encode={d.get('AllowHevcEncoding')}, AV1 encode={d.get('AllowAv1Encoding')}, tone mapping={d.get('EnableTonemapping')}, VPP tone mapping={d.get('EnableVppTonemapping')}\"")"
-        echo "    (Dashboard > Playback > Transcoding; reload the page if it was already open.)"
-        if [ "$GPU_TONEMAP" != 1 ] && [ "$GPU_VPP" != 1 ]; then
-            warn "Jellyfin: no tone mapping is available on this GPU/driver, so HDR video is transcoded without it (colors look washed out on SDR screens)."
-        elif [ "$GPU_TONEMAP" != 1 ]; then
-            echo "    Jellyfin: HDR10 is tone mapped by the Intel driver (VPP). The image has no OpenCL runtime, so HLG and Dolby Vision content is transcoded without tone mapping."
-        fi
-    else
-        todo "Jellyfin: accepted the encoding settings (HTTP $(http_code)) but reads back acceleration '${accel_now:-?}' instead of '$GPU_ACCEL'; set $GPU_ACCEL transcoding in Dashboard > Playback > Transcoding. Sent: $(printf '%s' "$body" | head -c 300)"
-    fi
 }
 
 # ── 8. Seerr ────────────────────────────────────────────────────────────────
@@ -2698,6 +2361,35 @@ configure_qui
 configure_tracearr
 configure_dockge
 
+# ── Jellyfin hardware transcoding ───────────────────────────────────────────
+# Done by jellyfin-hw-transcoding.sh, downloaded from this repository so the
+# GPU setup is maintained in one place. It runs last because it may add the
+# GPU to the Jellyfin stack and restart Jellyfin. --yes: launching with
+# auto-configure already asked for this; it still prints every change it makes.
+JF_HW_URL="https://raw.githubusercontent.com/serversathome/ServersatHome/refs/heads/main/jellyfin-hw-transcoding.sh"
+JF_HW_CMD="sudo su -c \"wget -O jellyfin-hw-transcoding.sh $JF_HW_URL && bash jellyfin-hw-transcoding.sh\""
+JF_HW_STATUS=""
+run_jellyfin_hw_transcoding() {
+    local script rc
+    info "Jellyfin hardware transcoding (jellyfin-hw-transcoding.sh)"
+    script=$(mktemp)
+    if ! curl -fsSL -m 60 "$JF_HW_URL" -o "$script" || [ ! -s "$script" ]; then
+        rm -f "$script"
+        JF_HW_STATUS="not set up: the script couldn't be downloaded"
+        todo "Jellyfin hardware transcoding: couldn't download jellyfin-hw-transcoding.sh. Run it later with: $JF_HW_CMD"
+        return 1
+    fi
+    bash "$script" --container jellyfin --yes; rc=$?
+    rm -f "$script"
+    if [ "$rc" -eq 0 ]; then
+        JF_HW_STATUS="handled by jellyfin-hw-transcoding.sh (see its summary above)"
+    else
+        JF_HW_STATUS="not finished (see jellyfin-hw-transcoding.sh's messages above)"
+        todo "Jellyfin hardware transcoding wasn't finished (see the messages above). After fixing what they say, run: $JF_HW_CMD"
+    fi
+}
+run_jellyfin_hw_transcoding
+
 # ── Summary ─────────────────────────────────────────────────────────────────
 echo ""
 echo "═══════════════════════════════════════════════════════════════"
@@ -2729,11 +2421,7 @@ echo "  (Your answers are kept root-only in $SETUP_STATE_FILE for re-runs.)"
 [ -n "$QB_FORWARDED_PORT" ] && echo "  qBittorrent listens on forwarded port $QB_FORWARDED_PORT (VPN_AUTO_PORT_FORWARD)."
 [ "$WG_FROM_AIRVPN" = 1 ] && echo "  qBittorrent's WireGuard config came from AirVPN; to change server, alerts or auto-switch: bash $(q "$AIRVPN_WG") --output $(q "$WG_FILE")"
 echo "  Stacks: $STACKS_PATH/<container>/compose.yaml, managed from Dockge at http://$HOST_IP:5001"
-if [ "$GPU_VENDOR" = "none" ]; then
-    echo "  Jellyfin transcoding: software (no usable GPU found).${GPU_NOTE:+ $GPU_NOTE}"
-else
-    echo "  Jellyfin transcoding: $GPU_ACCEL on ${GPU_NAME:-$GPU_VENDOR}; decode [${GPU_DEC:-none}], encode [${GPU_ENC:-none}]"
-fi
+echo "  Jellyfin hardware transcoding: $JF_HW_STATUS"
 if [ "${#TODO_LIST[@]}" -gt 0 ]; then
     echo ""
     echo "  Finish by hand:"
