@@ -411,9 +411,18 @@ gid_comment() {  # "107 = /dev/dri/renderD128, 44 = /dev/dri/card0"
     for x in "${n[@]}"; do out+=("${x%%=*} = ${x#*=Access to }"); done
     local IFS=$'\x1f'; local j="${out[*]}"; echo "${j//$'\x1f'/, }"
 }
-gidlist_has_gpu() {  # 0 if every GPU GID is in the container's GIDLIST
+# gidlist_has_gpu -> 0 if every GPU GID is given to the container, through
+# GIDLIST (what Emby's docs describe) or group_add (which also works with the
+# official image in practice), so a setup that already works isn't changed.
+gidlist_has_gpu() {
     local g; IFS=, read -ra gs <<<"$GIDS"
-    for g in "${gs[@]}"; do [[ ",$C_GIDLIST," == *,$g,* ]] || return 1; done
+    for g in "${gs[@]}"; do [[ ",$C_GIDLIST,$C_GROUPS," == *,$g,* ]] || return 1; done
+}
+# Where the GPU groups come from, for the message after the check.
+gpu_groups_source() {
+    local g; IFS=, read -ra gs <<<"$GIDS"
+    for g in "${gs[@]}"; do [[ ",$C_GIDLIST," == *,$g,* ]] || { echo "group_add"; return; }; done
+    echo "GIDLIST"
 }
 manual_exit() {
     echo ""
@@ -587,7 +596,8 @@ PY
 
 step 4 "Giving $APP access to the GPU"
 if [ "$GPU_VENDOR" = nvidia ]; then HAS_GPU=$C_NVIDIA; else HAS_GPU=$C_DRI; fi
-# Official Emby image: the device alone isn't enough, GIDLIST needs the groups.
+# Official Emby image: the device alone isn't enough, Emby also needs the
+# groups (in GIDLIST or group_add).
 [ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && [ "$HAS_GPU" = 1 ] && ! gidlist_has_gpu && HAS_GPU=0
 GPU_CHANGED=0
 if [ "$HAS_GPU" = 1 ]; then ok "The container already has access to the GPU."; else say "The $APP container can't use the GPU yet."; fi
@@ -677,7 +687,7 @@ fi
 if [ "$GPU_VENDOR" = nvidia ]; then gpu_ok=$C_NVIDIA; else gpu_ok=$C_DRI; fi
 [ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && ! gidlist_has_gpu && gpu_ok=0
 if [ "$gpu_ok" = 1 ]; then
-    ok "The container is set up with the GPU$([ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && echo " and the right groups in GIDLIST"). Emby detects it when it starts."
+    ok "The container is set up with the GPU$([ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && echo " and the right groups in $(gpu_groups_source)"). Emby detects it when it starts."
 else
     manual_exit "The container still doesn't have the GPU set up after recreating it."
 fi
