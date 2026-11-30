@@ -753,14 +753,16 @@ sys.exit(0 if ok else 1)' "$1" "$C_RUN_UID" "$C_RUN_GID" "$C_GIDLIST,$C_GROUPS"
 if [ -f "$ENC_FILE" ] && ! owner=$(emby_can_write "$ENC_FILE"); then
     echo ""
     warn "Emby can't save its transcoding settings: encoding.xml belongs to ${owner% *} (permissions ${owner#* }), but Emby runs as user $C_RUN_UID. Changes you make on Emby's Transcoding page show up but aren't saved, and are lost when Emby restarts. That also means the 'Now' column below may not match what the dashboard shows."
-    if confirm "Give encoding.xml to Emby's user ($C_RUN_UID:$C_RUN_GID) so Emby can save it again?"; then
-        chown "$C_RUN_UID:$C_RUN_GID" "$ENC_FILE" && chmod u+rw,g+rw "$ENC_FILE" \
-            && ok "encoding.xml now belongs to $C_RUN_UID:$C_RUN_GID." \
-            || todo "Couldn't change the owner of $ENC_FILE. Run: chown $C_RUN_UID:$C_RUN_GID $ENC_FILE"
+    SYS_OWNER=$(stat -c '%u:%g' "$CFG_HOST/system.xml")
+    if confirm "Give encoding.xml the same owner as Emby's system.xml ($SYS_OWNER) so Emby can save it again?"; then
+        chown --reference="$CFG_HOST/system.xml" "$ENC_FILE" && chmod u+rw "$ENC_FILE" \
+            && ok "encoding.xml now belongs to $SYS_OWNER, like system.xml." \
+            || todo "Couldn't change the owner of $ENC_FILE. Run: chown $SYS_OWNER $ENC_FILE"
         GPU_CHANGED=1
         note "If you changed transcoding settings in Emby's dashboard recently, set them again after this script finishes: they were never saved."
     else
-        todo "Emby can't save $ENC_FILE until its owner is fixed: chown $C_RUN_UID:$C_RUN_GID $ENC_FILE"
+        OWNER_TODO="Emby can't save $ENC_FILE until its owner is fixed: chown $SYS_OWNER $ENC_FILE"
+        todo "$OWNER_TODO"
     fi
 fi
 
@@ -844,10 +846,21 @@ else
     if [ -f "$ENC_FILE" ]; then
         BACKUP="$ENC_FILE.bak-$(date +%Y%m%d-%H%M%S)"
         cp -p "$ENC_FILE" "$BACKUP"
-        cat "$NEW_ENC" > "$ENC_FILE"          # cat > keeps the file's owner and mode
+        cat "$NEW_ENC" > "$ENC_FILE"          # cat > keeps the file's mode
     else
         cp "$NEW_ENC" "$ENC_FILE"
-        chown --reference="$CFG_HOST/system.xml" "$ENC_FILE"; chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
+        chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
+    fi
+    # Emby writes system.xml itself, so its owner is the user Emby saves as.
+    # Giving encoding.xml the same owner keeps Emby able to save it.
+    if chown --reference="$CFG_HOST/system.xml" "$ENC_FILE" && chmod u+rw "$ENC_FILE"; then
+        # The owner problem reported above (if any) is fixed now.
+        if [ -n "${OWNER_TODO:-}" ]; then
+            for i in "${!TODO_LIST[@]}"; do [ "${TODO_LIST[$i]}" = "$OWNER_TODO" ] && unset 'TODO_LIST[i]'; done
+            ok "encoding.xml now has the same owner as system.xml, so Emby can save it again."
+        fi
+    else
+        todo "Couldn't give $ENC_FILE the same owner as system.xml. Run: chown --reference=$CFG_HOST/system.xml $ENC_FILE"
     fi
     ok "Settings saved."
     [ -n "$BACKUP" ] && detail "Backup of the old settings: $BACKUP"
