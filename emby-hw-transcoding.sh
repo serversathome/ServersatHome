@@ -26,12 +26,15 @@
 #                     NVIDIA_DRIVER_CAPABILITIES=all in environment: when
 #                     Docker has the nvidia runtime (TrueNAS does once the
 #                     NVIDIA driver is on); a deploy: GPU reservation if not.
-#   5. Switches hardware acceleration on in Emby's transcoding settings
-#      (encoding.xml, edited while the container is briefly stopped):
+#   5. Switches hardware acceleration on in Emby's transcoding settings,
+#      edited while the container is briefly stopped. Emby 4.10 and later
+#      keep them in their database (data/library.db, the config_encoding
+#      entry); older Emby in config/encoding.xml:
 #      "Enable hardware acceleration when available" = Yes (an Advanced
 #      codec list is kept as it is), hardware encoding on, and HDR tone
 #      mapping on the GPU. Every other setting is kept and a backup is left
-#      next to the file. No Emby login or API key needed.
+#      next to the database (or file). No Emby login or API key needed: the
+#      API that saves these settings requires an admin login.
 #
 # Emby only uses the GPU for transcoding with an Emby Premiere subscription.
 #
