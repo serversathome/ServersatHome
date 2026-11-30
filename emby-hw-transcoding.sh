@@ -589,6 +589,7 @@ step 4 "Giving $APP access to the GPU"
 if [ "$GPU_VENDOR" = nvidia ]; then HAS_GPU=$C_NVIDIA; else HAS_GPU=$C_DRI; fi
 # Official Emby image: the device alone isn't enough, GIDLIST needs the groups.
 [ "$EMBY_OFFICIAL" = 1 ] && [ "$GPU_VENDOR" != nvidia ] && [ "$HAS_GPU" = 1 ] && ! gidlist_has_gpu && HAS_GPU=0
+GPU_CHANGED=0
 if [ "$HAS_GPU" = 1 ]; then ok "The container already has access to the GPU."; else say "The $APP container can't use the GPU yet."; fi
 
 # Can the compose file be updated? (sets TARGET, or WHY when it cannot)
@@ -636,13 +637,15 @@ if [ "$HAS_GPU" = 0 ]; then
            manual_exit "The compose file couldn't be updated automatically ($reason)." ;;
     esac
     if [ -n "$PATCHED" ]; then
-        say "These lines will be added to ${B}$TARGET${N}:"
+        ADDED=$(diff "$TARGET" "$PATCHED" | sed -n 's/^> //p')
+        if [ "$(printf '%s\n' "$ADDED" | wc -l)" -eq 1 ]; then NOUN="This line"; else NOUN="These lines"; fi
+        say "$NOUN will be added to ${B}$TARGET${N}:"
         echo ""
-        diff "$TARGET" "$PATCHED" | sed -n 's/^> //p' | sed "s/^/    ${G}+ /; s/\$/${N}/"
+        printf '%s\n' "$ADDED" | sed "s/^/    ${G}+ /; s/\$/${N}/"
         compose_args "$PATCHED"
         "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" config -q 2>"$WORK_DIR/config.err" \
             || manual_exit "The updated compose file didn't pass Docker Compose's check: $(head -3 "$WORK_DIR/config.err" | tr '\n' ' ')"
-        QUESTION="Add these lines and recreate the $APP container? $APP restarts, and anything playing will stop. A backup of the compose file is kept."
+        QUESTION="Add ${NOUN,,} and recreate the $APP container? $APP restarts, and anything playing will stop. A backup of the compose file is kept."
     else
         say "$TARGET already has these settings; the container just hasn't been recreated since."
         QUESTION="Recreate the $APP container now? $APP restarts, and anything playing will stop."
@@ -664,6 +667,7 @@ if [ "$HAS_GPU" = 0 ]; then
     [ -n "$newname" ] && CONTAINER="$newname"
     inspect_container
     ok "Container recreated with access to the GPU."
+    GPU_CHANGED=1
 fi
 [ "$C_STATE" = running ] || { docker start "$CONTAINER" >/dev/null && inspect_container; }
 [ "$C_STATE" = running ] || die "'$CONTAINER' isn't running ($C_STATE). Start it, then run this script again."
@@ -750,7 +754,7 @@ def put(name, value):
     el = root.find(name)
     if el is None: el = ET.SubElement(root, name)
     el.text = text
-MODES = {"0": "No", "1": "Yes (Emby picks the codecs)", "2": "Advanced (your own codec list)"}
+MODES = {"0": "No", "1": "Yes, Emby picks the codecs", "2": "Advanced, your own codec list"}
 def rows():
     mode = get("HardwareAccelerationMode") or "0"
     hw_tm, sw_tm = on("EnableHardwareToneMapping"), on("EnableSoftwareToneMapping")
@@ -827,7 +831,7 @@ fi
 line="════════════════════════════════════════════════════════════════════"
 echo ""
 echo "  ${G}${line}${N}"
-if [ "$CHANGED" = 1 ]; then
+if [ "$CHANGED" = 1 ] || [ "$GPU_CHANGED" = 1 ]; then
     echo "   ${B}All done! $APP now uses your GPU for transcoding.${N}"
 else
     echo "   ${B}All good! $APP was already set up to use your GPU.${N}"
