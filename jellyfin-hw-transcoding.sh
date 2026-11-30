@@ -1068,11 +1068,16 @@ else
     if [ -f "$ENC_FILE" ]; then
         BACKUP="$ENC_FILE.bak-$(date +%Y%m%d-%H%M%S)"
         cp -p "$ENC_FILE" "$BACKUP"
-        cat "$NEW_ENC" > "$ENC_FILE"          # cat > keeps the file's owner and mode
+        cat "$NEW_ENC" > "$ENC_FILE"          # cat > keeps the file's mode
     else
         cp "$NEW_ENC" "$ENC_FILE"
-        chown --reference="$CFG_HOST/system.xml" "$ENC_FILE"; chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
+        chmod --reference="$CFG_HOST/system.xml" "$ENC_FILE"
     fi
+    # Jellyfin writes system.xml itself, so its owner is the user Jellyfin
+    # saves as. Giving encoding.xml the same owner keeps Jellyfin able to
+    # save its transcoding page (a root-owned file would silently not save).
+    chown --reference="$CFG_HOST/system.xml" "$ENC_FILE" && chmod u+rw "$ENC_FILE" \
+        || todo "Couldn't give $ENC_FILE the same owner as system.xml. Run: chown --reference=$CFG_HOST/system.xml $ENC_FILE"
     ok "Settings saved."
     [ -n "$BACKUP" ] && detail "Backup of the old settings: $BACKUP"
     say "Starting Jellyfin..."
