@@ -9,8 +9,11 @@
 #      linuxserver/emby.
 #   2. Detects a GPU (NVIDIA, Intel or AMD, dedicated or integrated).
 #   3. Explains how Emby uses it: Emby runs its own hardware detection every
-#      time it starts and picks the codecs itself, so there is nothing for
-#      the script to measure.
+#      time it starts and turns on every hardware codec it finds (in its
+#      default order), so there is nothing for the script to measure.
+#      After the restart it reads Emby's hardware detection log and reports
+#      what Emby found: hardware codecs, HDR tone mapping (in the GPU driver
+#      or through OpenCL) and the settings Emby started with.
 #   4. Checks that the Emby container can use the GPU. If it cannot and it
 #      was started with Docker Compose (Dockge, plain compose), it offers to
 #      add what is missing to the compose file (a backup is kept) and
@@ -120,6 +123,7 @@ wait_for() {
     return 0
 }
 
+RUN_START=$(date +%s)
 WORK_DIR=$(mktemp -d)
 PATCHED=""
 trap 'rm -rf "$WORK_DIR"; [ -n "$PATCHED" ] && rm -f "$PATCHED"' EXIT
@@ -325,7 +329,7 @@ ok "Found ${B}$GPU_PRETTY${N}"
 # Emby runs its own hardware detection (ffdetect) every time it starts and
 # turns on the codecs it finds, so there is nothing to measure here.
 step 3 "How Emby will use your GPU"
-say "Emby tests your GPU itself each time it starts and picks the best codecs, so this script only needs to give Emby the GPU and switch hardware acceleration on."
+say "Emby tests your GPU itself each time it starts and turns on every hardware codec it finds, in its own default order. So this script only needs to give Emby the GPU and switch hardware acceleration on; at the end it reads Emby's detection log to show what Emby found, including HDR tone mapping."
 note "Emby only uses the GPU for transcoding with an Emby Premiere subscription. Without one, the settings are saved but Emby keeps transcoding on the CPU."
 GPU_ACCEL="auto"
 
@@ -827,7 +831,7 @@ if action == "plan":
     store, path, out = args
     st = load(store, path)
     on = lambda n: (st.get(n) or "").lower() == "true"
-    MODES = {"0": "No", "1": "Yes, Emby picks the codecs", "2": "Advanced, your own codec list"}
+    MODES = {"0": "No", "1": "Yes, every codec Emby detects", "2": "Advanced, your own codec list"}
     def rows():
         mode = st.get("HardwareAccelerationMode") or "0"
         hw_tm, sw_tm = on("EnableHardwareToneMapping"), on("EnableSoftwareToneMapping")
@@ -990,6 +994,96 @@ else
     fi
 fi
 
+# ── What Emby's own hardware detection found ───────────────────────────────
+# At every start Emby runs its detection (ffdetect) and writes the result to
+# <programdata>/logs/hardware_detection-<number>.txt as one JSON document:
+#   VideoDecoders / VideoEncoders: every codec, with IsHardwareCodec, its
+#     framework (SecondaryFramework: QuickSync, VaApi, NvEncDec, ...) and
+#     CodecDeviceInfo.Capabilities.SupportsNativeToneMapping (tone mapping
+#     in the GPU driver);
+#   FFmpegOpenCl.Lines: Emby's OpenCL test ("QSV to OpenCL mapping not
+#     usable" means QuickSync can't use OpenCL tone mapping);
+#   EncodingOptions: the settings Emby started with.
+# The check reads the newest log (written after this run's restart if Emby
+# was restarted) and reports what it says; nothing runs inside the container.
+LOG_DIR="$(dirname "$CFG_HOST")/logs"
+newest_detection_log() { ls -t "$LOG_DIR"/hardware_detection-*.txt 2>/dev/null | head -1; }
+if [ "$CHANGED" = 1 ] || [ "$GPU_CHANGED" = 1 ]; then
+    # Emby writes it during startup; give it a moment if it isn't there yet.
+    for _ in $(seq 1 24); do
+        f=$(newest_detection_log)
+        [ -n "$f" ] && [ "$(stat -c %Y "$f")" -ge "$RUN_START" ] && break
+        sleep 5
+    done
+fi
+DETECTION_LOG=$(newest_detection_log)
+TM_SUMMARY="Tone mapped on the GPU when it supports it"
+echo ""
+echo "  ${B}What Emby's hardware detection found${N}"
+if [ -z "$DETECTION_LOG" ]; then
+    note "Emby hasn't written a hardware detection log yet ($LOG_DIR/hardware_detection-*.txt), so tone mapping couldn't be checked. Run the script again after Emby has started once."
+else
+    detail "From $DETECTION_LOG ($(date -r "$DETECTION_LOG" '+%Y-%m-%d %H:%M'))"
+    report=$(python3 - "$DETECTION_LOG" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8-sig"))
+except (OSError, ValueError) as ex:
+    print(f"error\tthe log couldn't be read as JSON ({ex})"); sys.exit(0)
+NAMES = {"QuickSync": "Intel QuickSync", "VaApi": "VAAPI", "NvEncDec": "NVIDIA", "Amf": "AMD AMF", "D3d11va": "D3D11VA", "DxVa": "DXVA"}
+count, native = {}, set()
+for section in ("VideoDecoders", "VideoEncoders"):
+    for c in (d.get(section) or {}).values():
+        if not isinstance(c, dict) or not c.get("IsHardwareCodec"): continue
+        fw = NAMES.get(c.get("SecondaryFramework"), c.get("SecondaryFramework") or "other")
+        count[fw] = count.get(fw, 0) + 1
+        if ((c.get("CodecDeviceInfo") or {}).get("Capabilities") or {}).get("SupportsNativeToneMapping"):
+            native.add(fw)
+lines = (d.get("FFmpegOpenCl") or {}).get("Lines") or []
+platform = next((l.split("Platform Name:", 1)[1].split(",")[0].strip() for l in lines if "Platform Name:" in l), "")
+qsv_ocl_broken = any("QSV to OpenCL mapping not usable" in l for l in lines)
+opts = d.get("EncodingOptions") or {}
+print("codecs\t" + ", ".join(f"{k} ({v})" for k, v in sorted(count.items())))
+print("native\t" + ", ".join(sorted(native)))
+print("opencl\t" + platform)
+print("qsv_ocl_broken\t" + ("1" if qsv_ocl_broken else ""))
+print("qsv_present\t" + ("1" if "Intel QuickSync" in count else ""))
+print("mode\t" + str(opts.get("HardwareAccelerationMode", "")))
+print("hwtm\t" + str(opts.get("EnableHardwareToneMapping", "")).lower())
+PY
+)
+    field() { printf '%s\n' "$report" | awk -F'\t' -v k="$1" '$1 == k { print $2 }'; }
+    if [ -n "$(field error)" ]; then
+        note "Couldn't read Emby's hardware detection log: $(field error)."
+    else
+        codecs=$(field codecs); native=$(field native); opencl=$(field opencl)
+        if [ -n "$codecs" ]; then ok "Hardware codecs found: $codecs"
+        else warn "Emby found no hardware codecs, so it will transcode on the CPU. Check that the container has the GPU (step 4) and Emby's log for errors."; fi
+        if [ -n "$native" ]; then ok "HDR tone mapping in the GPU driver: $native"; fi
+        if [ -n "$opencl" ]; then
+            if [ "$(field qsv_ocl_broken)" = 1 ]; then
+                note "OpenCL runtime found ($opencl), but Emby's test says QuickSync can't hand video to it (\"QSV to OpenCL mapping not usable\"), so QuickSync streams can't use OpenCL tone mapping.${native:+ $native can still tone map in the GPU driver.}"
+            else
+                ok "OpenCL tone mapping available ($opencl)."
+            fi
+        fi
+        if [ -n "$native" ] || { [ -n "$opencl" ] && [ "$(field qsv_ocl_broken)" != 1 ]; }; then
+            if [ -n "$native" ]; then TM_SUMMARY="On the GPU, through $native"; else TM_SUMMARY="On the GPU, through OpenCL"; fi
+        elif [ -n "$codecs" ]; then
+            TM_SUMMARY="Not available on this GPU"
+            warn "Emby found no way to tone map HDR on this GPU, so HDR videos will look washed out when transcoded for SDR screens. Emby's 'Enable Software Tone Mapping' (Tone Mapping tab) does it on the CPU instead, but needs a powerful CPU."
+        fi
+        # Emby records the settings it started with: confirm they're the saved ones.
+        mode_log=$(field mode); hwtm_log=$(field hwtm)
+        if [ "$mode_log" = 1 ] || [ "$mode_log" = 2 ]; then
+            if [ "$hwtm_log" = true ]; then ok "Emby started with these settings: hardware acceleration on, hardware tone mapping on."
+            else warn "Emby started with hardware tone mapping off. Turn on 'Enable Hardware Accelerated Tone Mapping' on Emby's Tone Mapping tab."; fi
+        elif [ -n "$mode_log" ]; then
+            warn "This detection log shows Emby running with hardware acceleration off (mode $mode_log). If Emby was restarted by this script, check its settings under Transcoding."
+        fi
+    fi
+fi
+
 # ── Summary ─────────────────────────────────────────────────────────────────
 line="════════════════════════════════════════════════════════════════════"
 echo ""
@@ -1002,7 +1096,7 @@ fi
 echo "  ${G}${line}${N}"
 printf '    %-9s %s\n' "GPU" "$GPU_PRETTY"
 printf '    %-9s %s\n' "Method" "$(accel_name "$GPU_ACCEL")"
-printf '    %-9s %s\n' "HDR" "Tone mapped on the GPU when it supports it"
+printf '    %-9s %s\n' "HDR" "$TM_SUMMARY"
 echo ""
 warn "Emby only uses the GPU with an Emby Premiere subscription. Without one, it keeps transcoding on the CPU."
 
