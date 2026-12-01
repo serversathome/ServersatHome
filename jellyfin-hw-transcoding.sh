@@ -6,7 +6,11 @@
 # What it does, in order:
 #   1. Finds your Jellyfin container (any image whose name is "jellyfin":
 #      linuxserver, the official jellyfin/jellyfin, hotio, ...).
-#   2. Detects a GPU (NVIDIA, Intel or AMD, dedicated or integrated).
+#   2. Detects every GPU (NVIDIA, Intel or AMD, dedicated or integrated).
+#      Jellyfin transcodes on one: with several, it asks which (or --gpu),
+#      recommending the one Jellyfin already uses, else NVIDIA, then a
+#      dedicated Intel GPU (Arc), then Intel's graphics in the CPU, then AMD.
+#      With several NVIDIA cards, only the chosen one is given to Jellyfin.
 #   3. Measures what that GPU can really decode and encode, with Jellyfin's
 #      own ffmpeg, in a throwaway container from your Jellyfin image
 #      (docker run --rm: nothing stays behind).
@@ -44,7 +48,10 @@
 #
 # Options:
 #   --container NAME   the Jellyfin container (asked if there are several)
-#   --yes              answer yes to every question (non-interactive)
+#   --gpu ID           the GPU to use when there are several, e.g. renderD129
+#                      (Intel/AMD) or nvidia1 (NVIDIA); asked if not given
+#   --yes              answer yes to every question (non-interactive; with
+#                      several GPUs it takes the recommended one)
 # ============================================================================
 
 # shellcheck disable=SC2015
@@ -79,11 +86,13 @@ todo() { TODO_LIST+=("$*"); warn "$*"; }
 
 usage() { awk 'NR > 2 && /^# =+$/ { exit } NR > 2' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 
-CONTAINER=""; ASSUME_YES=0
+CONTAINER=""; ASSUME_YES=0; GPU_CHOICE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --container) CONTAINER="${2:-}"; shift 2 ;;
         --container=*) CONTAINER="${1#*=}"; shift ;;
+        --gpu) GPU_CHOICE="${2:-}"; shift 2 ;;
+        --gpu=*) GPU_CHOICE="${1#*=}"; shift ;;
         -y|--yes) ASSUME_YES=1; shift ;;
         -h|--help) usage ;;
         *) die "Unknown option '$1' (see --help)." ;;
@@ -244,6 +253,11 @@ for r in h.get("DeviceRequests") or []:
     if r.get("Driver") == "nvidia" or "gpu" in caps:
         nvidia = True; nv_caps += caps
 mounts = [{"src": m.get("Source", ""), "dst": m.get("Destination", "")} for m in (c.get("Mounts") or [])]
+# Which GPUs exactly: device paths (Intel/AMD) and NVIDIA card IDs.
+dri_paths = [d.get("PathOnHost") or "" for d in (h.get("Devices") or [])]
+dri_paths += [m["src"] for m in mounts if m["src"].startswith("/dev/dri")]
+if h.get("Privileged"): dri_paths.append("privileged")
+nv_ids = [i for r in (h.get("DeviceRequests") or []) if r.get("Driver") == "nvidia" or "gpu" in [x for g in (r.get("Capabilities") or []) for x in g] for i in (r.get("DeviceIDs") or [])]
 out = {
     "C_IMAGE": cfg.get("Image", ""), "C_STATE": (c.get("State") or {}).get("Status", ""),
     "C_DRI": int(dri), "C_NVIDIA": int(nvidia),
@@ -255,6 +269,8 @@ out = {
     "C_ENVFILES": labels.get("com.docker.compose.project.environment_file", ""),
     "C_CFGDIR": env.get("JELLYFIN_CONFIG_DIR", ""), "C_MOUNTS": json.dumps(mounts),
     "C_MODS": env.get("DOCKER_MODS", ""),
+    "C_DRI_PATHS": ",".join(x for x in dri_paths if x),
+    "C_NV_IDS": ",".join(nv_ids), "C_NV_ENVDEV": env.get("NVIDIA_VISIBLE_DEVICES", ""),
 }
 for k, v in out.items():
     print(k + "=" + shlex.quote(str(v)))')
@@ -271,46 +287,98 @@ detail "Image: $JELLYFIN_IMAGE"
 #   NVIDIA : needs the NVIDIA driver on the host (TrueNAS: Apps > Settings >
 #            Install NVIDIA Drivers) and the NVIDIA container toolkit.
 #   Intel / AMD : the render node under /dev/dri, plus the groups that own it.
-# Preference when several are present: NVIDIA, then Intel, then AMD.
-GPU_VENDOR="none"; GPU_NAME=""; GPU_RENDER=""; GPU_NOTE=""
+# Every usable GPU is listed; Jellyfin transcodes on one. With several, the
+# user picks (or --gpu). The recommended one is the GPU Jellyfin already uses
+# (on a re-run), else NVIDIA, then a dedicated Intel GPU (Arc), then Intel's
+# graphics built into the CPU (always PCI 00:02.0), then AMD.
+GPU_VENDOR="none"; GPU_NAME=""; GPU_RENDER=""; GPU_NOTE=""; GPU_ID=""; GPU_NV_UUID=""
 NVIDIA_DRIVER_HINT="install the NVIDIA driver and the NVIDIA Container Toolkit (on TrueNAS: turn on 'Install NVIDIA Drivers' under Apps > Settings)"
-detect_gpu() {
-    local node vendor dev
+US=$'\x1f'   # field separator for GPU records (fields can be empty)
+GPUS=()      # vendor US id US render US nvidia-uuid US pci US kind US name
+find_gpus() {
+    local node vendor pci name kind idx uuid bus missing=""
     if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
-        GPU_VENDOR="nvidia"
-        GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
-        return 0
-    fi
-    if lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -qi nvidia; then
+        while IFS=, read -r idx uuid name bus; do
+            idx=${idx// /}; uuid=${uuid// /}; bus=${bus// /}; name=${name#"${name%%[![:space:]]*}"}
+            [ -n "$uuid" ] && GPUS+=("nvidia${US}nvidia${idx}${US}${US}${uuid}${US}${bus}${US}card${US}${name}")
+        done < <(nvidia-smi --query-gpu=index,uuid,name,pci.bus_id --format=csv,noheader 2>/dev/null)
+    elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -qi nvidia; then
         GPU_NOTE="An NVIDIA GPU is in the PCI list but its driver is not loaded: $NVIDIA_DRIVER_HINT, then re-run this script."
     fi
     for node in /sys/class/drm/renderD*; do
         [ -r "$node/device/vendor" ] || continue
-        vendor=$(cat "$node/device/vendor")
-        case "$vendor" in
-            0x8086) GPU_VENDOR="intel"; GPU_RENDER="/dev/dri/${node##*/}"; break ;;
-            0x1002) [ "$GPU_VENDOR" = "none" ] && { GPU_VENDOR="amd"; GPU_RENDER="/dev/dri/${node##*/}"; } ;;
-        esac
+        case "$(cat "$node/device/vendor")" in 0x8086) vendor=intel ;; 0x1002) vendor=amd ;; *) continue ;; esac
+        if [ ! -c "/dev/dri/${node##*/}" ]; then missing+="${missing:+ }/dev/dri/${node##*/}"; continue; fi
+        pci=$(basename "$(readlink -f "$node/device" 2>/dev/null)" 2>/dev/null)
+        name=$(lspci -s "$pci" 2>/dev/null | sed 's/^[0-9a-f:.]* [^:]*: //' | head -1)
+        kind=""
+        if [ "$vendor" = intel ]; then if [[ "$pci" == *:00:02.0 ]]; then kind=integrated; else kind=dedicated; fi; fi
+        GPUS+=("${vendor}${US}${node##*/}${US}/dev/dri/${node##*/}${US}${US}${pci}${US}${kind}${US}${name}")
     done
-    if [ "$GPU_VENDOR" != "none" ] && [ ! -c "$GPU_RENDER" ]; then
+    if [ "${#GPUS[@]}" -eq 0 ] && [ -n "$missing" ]; then
         if [ "$IN_LXC" = 1 ]; then
-            GPU_NOTE="This is an LXC container: the host has a ${GPU_VENDOR^^} GPU, but $GPU_RENDER hasn't been passed into this container. On Proxmox: select the LXC, then Resources > Add > Device Passthrough, add $GPU_RENDER (and /dev/dri/card0), restart the LXC and run this script again."
+            GPU_NOTE="This is an LXC container: the host has a GPU, but $missing hasn't been passed into this container. On Proxmox: select the LXC, then Resources > Add > Device Passthrough, add ${missing%% *} (and /dev/dri/card0), restart the LXC and run this script again."
         else
-            GPU_NOTE="The ${GPU_VENDOR^^} GPU is listed, but $GPU_RENDER doesn't exist on this machine, so Docker can't hand it to Jellyfin."
+            GPU_NOTE="A GPU is listed, but $missing doesn't exist on this machine, so Docker can't hand it to Jellyfin."
         fi
-        GPU_VENDOR="none"
-    fi
-    if [ "$GPU_VENDOR" != "none" ]; then
-        dev=$(basename "$(readlink -f "/sys/class/drm/${GPU_RENDER##*/}/device" 2>/dev/null)" 2>/dev/null)
-        GPU_NAME=$(lspci -s "$dev" 2>/dev/null | sed 's/^[0-9a-f:.]* [^:]*: //' | head -1)
-        [ -z "$GPU_NOTE" ] || GPU_NOTE="an NVIDIA GPU is also present but its driver is not loaded ($NVIDIA_DRIVER_HINT); the ${GPU_VENDOR^^} GPU is used instead"
     fi
 }
-detect_gpu
+# gpu_fields <record> -> sets g_vendor g_id g_render g_uuid g_pci g_kind g_name
+gpu_fields() { IFS="$US" read -r g_vendor g_id g_render g_uuid g_pci g_kind g_name <<<"$1"; }
+gpu_label() {   # a line for the list: name, kind, ID
+    gpu_fields "$1"
+    local what
+    case "$g_vendor:$g_kind" in
+        intel:integrated) what="built into the CPU" ;; intel:dedicated) what="graphics card" ;;
+        nvidia:*) what="graphics card" ;; *) what="" ;;
+    esac
+    printf '%s%s  %s(%s, PCI %s)%s' "$(pretty_gpu "${g_name:-${g_vendor^^} GPU}" "$g_vendor")" "${what:+, $what}" "$D" "$g_id" "${g_pci##*0000:}" "$N"
+}
+# The GPU Jellyfin uses now (on a re-run): its saved device for Intel/AMD,
+# or the NVIDIA card the container is given. Read from the host side only.
+saved_gpu_id() {
+    local saved accel dev pinned rec
+    saved=$(python3 - "$C_MOUNTS" "$C_CFGDIR" <<'PY'
+import json, os, sys, xml.etree.ElementTree as ET
+mounts, cfgdir = json.loads(sys.argv[1]), sys.argv[2]
+def host(d):
+    d, best = d.rstrip("/"), None
+    for m in mounts:
+        dst = m["dst"].rstrip("/")
+        if m["src"] and (d == dst or d.startswith(dst + "/")) and (best is None or len(dst) > len(best["dst"].rstrip("/"))): best = m
+    return best["src"].rstrip("/") + d[len(best["dst"].rstrip("/")):] if best else None
+for d in [x for x in (cfgdir, "/config/config", "/config") if x]:
+    h = host(d)
+    if h and os.path.isfile(os.path.join(h, "system.xml")):
+        try: r = ET.parse(os.path.join(h, "encoding.xml")).getroot()
+        except (OSError, ET.ParseError): break
+        print((r.findtext("HardwareAccelerationType") or "") + "\t" + (r.findtext("QsvDevice") or r.findtext("VaapiDevice") or ""))
+        break
+PY
+)
+    accel=${saved%%$'\t'*}; dev=${saved#*$'\t'}
+    pinned=${C_NV_IDS%%,*}; [ -n "$pinned" ] || pinned=$C_NV_ENVDEV
+    for rec in "${GPUS[@]}"; do
+        gpu_fields "$rec"
+        case "$accel" in
+            qsv|vaapi) [ -n "$dev" ] && [ "$g_render" = "$dev" ] && { echo "$g_id"; return; } ;;
+            nvenc) if [ "$g_vendor" = nvidia ]; then
+                       case "$pinned" in ""|all|none|void) echo "$g_id"; return ;; esac
+                       if [ "$pinned" = "$g_uuid" ] || [ "$pinned" = "${g_id#nvidia}" ]; then echo "$g_id"; return; fi
+                   fi ;;
+        esac
+    done
+}
+gpu_rank() {   # lower is better
+    gpu_fields "$1"
+    [ -n "$SAVED_GPU" ] && [ "$g_id" = "$SAVED_GPU" ] && { echo 0; return; }
+    case "$g_vendor:$g_kind" in nvidia:*) echo 1 ;; intel:dedicated) echo 2 ;; intel:*) echo 3 ;; *) echo 4 ;; esac
+}
+find_gpus
 step 2 "Looking for a GPU"
 GPU_DRI_NODES=$(find /dev/dri -maxdepth 1 -name 'card*' -o -name 'renderD*' 2>/dev/null | sed 's|.*/||' | sort | tr '\n' ' ')
 GPU_DISPLAYS=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | sed 's/^[0-9a-f:.]* //')
-if [ "$GPU_VENDOR" = none ]; then
+if [ "${#GPUS[@]}" -eq 0 ]; then
     warn "No GPU that Jellyfin can use was found, so Jellyfin will keep transcoding on the CPU."
     if [ -n "$GPU_DISPLAYS" ] && ! printf '%s\n' "$GPU_DISPLAYS" | grep -viE '1234:1111|qemu|bochs|virtio|vmware|hyper-v|microsoft corporation|red hat' | grep -q .; then
         say "This looks like a virtual machine whose real GPU hasn't been passed through. Pass the GPU to the VM (on Proxmox: Hardware > Add > PCI Device), then run this script again."
@@ -325,9 +393,51 @@ if [ "$GPU_VENDOR" = none ]; then
     say "Nothing was changed."
     exit 0
 fi
+SAVED_GPU=$(saved_gpu_id)
+# The recommended GPU: lowest rank, first found on a tie.
+best=0; best_rank=9
+for i in "${!GPUS[@]}"; do r=$(gpu_rank "${GPUS[$i]}"); [ "$r" -lt "$best_rank" ] && { best=$i; best_rank=$r; }; done
+pick=""
+if [ -n "$GPU_CHOICE" ]; then
+    for i in "${!GPUS[@]}"; do
+        gpu_fields "${GPUS[$i]}"
+        if [ "$GPU_CHOICE" = "$g_id" ] || [ "$GPU_CHOICE" = "$g_render" ]; then pick=$i; break; fi
+    done
+    [ -n "$pick" ] || die "--gpu $GPU_CHOICE doesn't match a GPU here. The GPUs are: $(for r in "${GPUS[@]}"; do gpu_fields "$r"; printf '%s ' "$g_id"; done)"
+elif [ "${#GPUS[@]}" -eq 1 ]; then
+    pick=0
+else
+    say "This machine has ${#GPUS[@]} GPUs. Jellyfin transcodes on one of them:"
+    for i in "${!GPUS[@]}"; do
+        gpu_fields "${GPUS[$i]}"
+        mark=""
+        [ "$i" = "$best" ] && mark=" ${G}(recommended)${N}"
+        [ -n "$SAVED_GPU" ] && [ "$g_id" = "$SAVED_GPU" ] && mark=" ${G}(used by Jellyfin now)${N}"
+        printf '    %d) %s%s\n' "$(( i + 1 ))" "$(gpu_label "${GPUS[$i]}")" "$mark"
+    done
+    if [ "$ASSUME_YES" = 1 ]; then
+        pick=$best
+        gpu_fields "${GPUS[$pick]}"
+        detail "Using the recommended one (--yes). To choose another, run the script with --gpu ID, e.g. --gpu $g_id."
+    else
+        while :; do
+            read -rp "    Which GPU should Jellyfin use? [1-${#GPUS[@]}] (Enter for $(( best + 1 ))) " ans
+            [ -z "$ans" ] && { pick=$best; break; }
+            if [[ "$ans" =~ ^[0-9]+$ ]] && [ "$ans" -ge 1 ] && [ "$ans" -le "${#GPUS[@]}" ]; then pick=$(( ans - 1 )); break; fi
+        done
+    fi
+fi
+gpu_fields "${GPUS[$pick]}"
+GPU_VENDOR=$g_vendor; GPU_ID=$g_id; GPU_RENDER=$g_render; GPU_NV_UUID=$g_uuid; GPU_NAME=$g_name
+# Several NVIDIA cards: the container is given only the chosen one (by its
+# ID), so Jellyfin, which uses the first card it sees, can't end up on another.
+NV_COUNT=0; for r in "${GPUS[@]}"; do [[ "$r" == nvidia${US}* ]] && NV_COUNT=$(( NV_COUNT + 1 )); done
+NV_PIN=""; [ "$GPU_VENDOR" = nvidia ] && [ "$NV_COUNT" -gt 1 ] && NV_PIN="$GPU_NV_UUID"
+[ -n "$GPU_NOTE" ] && [ "$GPU_VENDOR" != nvidia ] && GPU_NOTE="an NVIDIA GPU is also present but its driver is not loaded ($NVIDIA_DRIVER_HINT), so it isn't offered"
 GPU_PRETTY=$(pretty_gpu "${GPU_NAME:-${GPU_VENDOR^^} GPU}" "$GPU_VENDOR")
-ok "Found ${B}$GPU_PRETTY${N}"
-[ "$GPU_VENDOR" != nvidia ] && detail "Device: $GPU_RENDER"
+if [ "${#GPUS[@]}" -gt 1 ]; then ok "Using ${B}$GPU_PRETTY${N}"; else ok "Found ${B}$GPU_PRETTY${N}"; fi
+if [ "$GPU_VENDOR" != nvidia ]; then detail "Device: $GPU_RENDER"
+elif [ -n "$NV_PIN" ]; then detail "Card: $GPU_ID ($GPU_NV_UUID); only this card will be given to Jellyfin"; fi
 [ -n "$GPU_NOTE" ] && note "$GPU_NOTE"
 
 # ── 3. What can the GPU really do? ──────────────────────────────────────────
@@ -424,7 +534,7 @@ probe_gpu() {
     local out rc
     say "Running a quick test with Jellyfin's own ffmpeg in a temporary container. This takes a minute or so, and nothing is left behind."
     case "$GPU_VENDOR" in
-        nvidia) out=$(timeout 900 docker run --rm -u 0 --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all --entrypoint /bin/bash "$JELLYFIN_IMAGE" -c "$PROBE_NVIDIA" 2>&1) ;;
+        nvidia) out=$(timeout 900 docker run --rm -u 0 --gpus "${NV_PIN:+device=}${NV_PIN:-all}" -e NVIDIA_DRIVER_CAPABILITIES=all --entrypoint /bin/bash "$JELLYFIN_IMAGE" -c "$PROBE_NVIDIA" 2>&1) ;;
         *)      out=$(timeout 900 docker run --rm -u 0 --device /dev/dri:/dev/dri -e RENDER="$GPU_RENDER" --entrypoint /bin/bash "$JELLYFIN_IMAGE" -c "$PROBE_VAAPI" 2>&1) ;;
     esac
     rc=$?
@@ -551,12 +661,12 @@ manual_snippet() {
         cat <<EOF
         runtime: nvidia
         environment:
-          - NVIDIA_VISIBLE_DEVICES=all
+          - NVIDIA_VISIBLE_DEVICES=${NV_PIN:-all}
           - NVIDIA_DRIVER_CAPABILITIES=all
 EOF
         echo ""
         detail "(Add the two NVIDIA_ lines to your existing environment: list rather than making a second one.)"
-        detail "Started with docker run instead? Use: --runtime nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all"
+        detail "Started with docker run instead? Use: --runtime nvidia -e NVIDIA_VISIBLE_DEVICES=${NV_PIN:-all} -e NVIDIA_DRIVER_CAPABILITIES=all"
     elif [ "$GPU_VENDOR" = nvidia ]; then
         cat <<EOF
         deploy:
@@ -564,11 +674,11 @@ EOF
             reservations:
               devices:
                 - driver: nvidia
-                  count: all
+                  $(if [ -n "$NV_PIN" ]; then echo "device_ids: [\"$NV_PIN\"]"; else echo "count: all"; fi)
                   capabilities: [gpu, compute, utility, video]
 EOF
         echo ""
-        detail "Started with docker run instead? Use: --gpus 'all,\"capabilities=compute,utility,video\"'"
+        detail "Started with docker run instead? Use: --gpus '\"${NV_PIN:+device=$NV_PIN,}${NV_PIN:-all,}capabilities=compute,utility,video\"'"
     else
         local g x n
         echo "        group_add:"
@@ -597,7 +707,7 @@ manual_exit() {
 # survive: it only appends keys or list items inside the service's block.
 patch_compose() {
     MODE="$GPU_VENDOR" GID_NOTES="$GID_NOTES" NV_RUNTIME="$NV_RUNTIME" PASSTHROUGH="${PASSTHROUGH:-1}" \
-    MOD="${MOD:-}" MOD_VALUE="${MOD_VALUE:-}" python3 - "$@" <<'PY'
+    MOD="${MOD:-}" MOD_VALUE="${MOD_VALUE:-}" NV_PIN="$NV_PIN" RENDER="$GPU_RENDER" CARD="$CARD_NODE" python3 - "$@" <<'PY'
 import os, re, sys
 path, svc, out = sys.argv[1:4]
 mode = os.environ["MODE"]
@@ -713,20 +823,44 @@ elif mode == "nvidia" and os.environ["NV_RUNTIME"] == "1" and "deploy" not in ke
             fail(f"the service already sets 'runtime: {keys['runtime'][1]}'; change it to nvidia by hand")
     else:
         tail.append(" " * child + "runtime: nvidia")
-    ensure_env({"NVIDIA_VISIBLE_DEVICES": "all", "NVIDIA_DRIVER_CAPABILITIES": "all"})
+    pin = os.environ["NV_PIN"]
+    if pin and "environment" in keys:
+        # Several NVIDIA cards: point an existing NVIDIA_VISIBLE_DEVICES at the chosen one.
+        have, _, _, style = env_block()
+        if "NVIDIA_VISIBLE_DEVICES" in have and have["NVIDIA_VISIBLE_DEVICES"][0] != pin:
+            j = have["NVIDIA_VISIBLE_DEVICES"][1]; l = lines[j]
+            comment = re.search(r"\s+#.*$", l)
+            lines[j] = " " * ind(l) + (f"- NVIDIA_VISIBLE_DEVICES={pin}" if style == "list" else f"NVIDIA_VISIBLE_DEVICES: {pin}") + (comment.group(0) if comment else "")
+            changed.append(j)
+    ensure_env({"NVIDIA_VISIBLE_DEVICES": pin or "all", "NVIDIA_DRIVER_CAPABILITIES": "all"})
 elif mode == "nvidia":
+    pin = os.environ["NV_PIN"]
     if "deploy" in keys:
         i, _ = keys["deploy"]
         text = "\n".join(lines[i:end])
-        if "nvidia" in text or "gpu" in text: sys.exit(1)
-        fail("the service already has a 'deploy:' section; add the GPU reservation to it by hand")
-    if "runtime" in keys: fail("the service uses 'runtime:'; add NVIDIA_DRIVER_CAPABILITIES=all and NVIDIA_VISIBLE_DEVICES=all by hand")
-    s = lambda n: " " * (child + step * n)
-    tail.extend([s(0) + "deploy:", s(1) + "resources:", s(2) + "reservations:", s(3) + "devices:",
-                 s(4) + "- driver: nvidia", s(4) + "  count: all", s(4) + "  capabilities: [gpu, compute, utility, video]"])
+        if not ("nvidia" in text or "gpu" in text):
+            fail("the service already has a 'deploy:' section; add the GPU reservation to it by hand")
+        if pin:
+            # Several NVIDIA cards: reserve only the chosen one.
+            hit = next((j for j in range(i, end) if re.match(r"\s*(count|device_ids)\s*:", lines[j])), None)
+            if hit is None: fail("the GPU reservation has neither 'count:' nor 'device_ids:'; set device_ids to the chosen card by hand")
+            new = " " * ind(lines[hit]) + f'device_ids: ["{pin}"]'
+            if lines[hit].split("#")[0].rstrip() != new: lines[hit] = new; changed.append(hit)
+    elif "runtime" in keys: fail("the service uses 'runtime:'; add NVIDIA_DRIVER_CAPABILITIES=all and NVIDIA_VISIBLE_DEVICES=all by hand")
+    else:
+        s = lambda n: " " * (child + step * n)
+        which = f'  device_ids: ["{pin}"]' if pin else "  count: all"
+        tail.extend([s(0) + "deploy:", s(1) + "resources:", s(2) + "reservations:", s(3) + "devices:",
+                     s(4) + "- driver: nvidia", s(4) + which, s(4) + "  capabilities: [gpu, compute, utility, video]"])
 else:
     ensure_list("group_add", [f'"{g}"  # {note}' for g, note in gid_notes], lambda items, w: w.split("#")[0].strip().strip('"') in items)
-    ensure_list("devices", ["/dev/dri:/dev/dri"], lambda items, w: any(re.match(r"/dev/dri(/|:|$)", x) for x in items))
+    whole = lambda x: re.match(r"/dev/dri/?(:|$)", x)
+    if "devices" not in keys:
+        ensure_list("devices", ["/dev/dri:/dev/dri"], lambda items, w: False)
+    elif not any(whole(x) for x in block("devices")[0]):
+        # The file lists single devices: add the chosen GPU's, if missing.
+        want = [f"{d}:{d}" for d in (os.environ["RENDER"], os.environ["CARD"]) if d]
+        ensure_list("devices", want, lambda items, w: any(x.split(":")[0] == w.split(":")[0] for x in items))
 if os.environ["MOD"]: ensure_mod(os.environ["MOD"], os.environ["MOD_VALUE"] or os.environ["MOD"])
 if not inserts and not tail and not changed: sys.exit(1)
 # Inserting at the same spot puts the later insert first, so the new keys
@@ -768,8 +902,21 @@ opencl_in_container() {
         -init_hw_device vaapi=va:"$GPU_RENDER" -init_hw_device opencl=ocl@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1
 }
 
+# gpu_in_container -> 0 if the container is given the chosen GPU: all of
+# /dev/dri or the chosen render node (Intel/AMD); for NVIDIA with several
+# cards, exactly the chosen card.
+gpu_in_container() {
+    if [ "$GPU_VENDOR" = nvidia ]; then
+        [ "$C_NVIDIA" = 1 ] || return 1
+        [ -n "$NV_PIN" ] || return 0
+        local pinned=${C_NV_IDS:-$C_NV_ENVDEV}
+        [ "$pinned" = "$GPU_NV_UUID" ] || [ "$pinned" = "${GPU_ID#nvidia}" ]
+    else
+        [[ ",$C_DRI_PATHS," =~ ,(/dev/dri/?|privileged|$GPU_RENDER), ]]
+    fi
+}
 step 4 "Giving Jellyfin access to the GPU"
-if [ "$GPU_VENDOR" = nvidia ]; then HAS_GPU=$C_NVIDIA; else HAS_GPU=$C_DRI; fi
+if gpu_in_container; then HAS_GPU=1; else HAS_GPU=0; fi
 # Full HDR tone mapping (HLG, Dolby Vision) needs OpenCL. linuxserver's image
 # leaves Intel's OpenCL runtime out and offers it as a mod, installed when the
 # container starts. It is added in the same compose edit as the GPU lines, or
@@ -780,7 +927,9 @@ WANT_MOD=0
 [ "$GPU_VENDOR" = intel ] && [ "$GPU_TONEMAP" != 1 ] && [[ "$JELLYFIN_IMAGE" == *linuxserver/jellyfin* ]] \
     && [[ "$C_MODS" != *jellyfin-opencl-intel* ]] && WANT_MOD=1
 GPU_CHANGED=0
-if [ "$HAS_GPU" = 1 ]; then ok "The container already has access to the GPU."; else say "The Jellyfin container can't see the GPU yet."; fi
+if [ "$HAS_GPU" = 1 ]; then ok "The container already has access to the GPU."
+elif [ "$GPU_VENDOR" = nvidia ] && [ "$C_NVIDIA" = 1 ]; then say "The Jellyfin container is given NVIDIA cards, but not only the chosen one ($GPU_ID)."
+else say "The Jellyfin container can't see the chosen GPU yet."; fi
 
 # Can the compose file be updated? (sets TARGET, or WHY when it cannot)
 TARGET=""; WHY=""
@@ -894,6 +1043,12 @@ fi
 
 if verify_in_container; then
     ok "Checked from inside the container: Jellyfin can use the GPU."
+    if [ -n "$NV_PIN" ]; then
+        seen=$(timeout 60 docker exec "$CONTAINER" nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | tr -d ' ' | paste -sd, -)
+        if [ "$seen" = "$NV_PIN" ]; then ok "Jellyfin sees only the chosen card ($GPU_ID)."
+        elif [ -n "$seen" ]; then warn "Jellyfin sees these NVIDIA cards: $seen, not only the chosen one ($NV_PIN). It uses the first one it sees."
+        else detail "(Couldn't list the cards inside the container to confirm which one Jellyfin sees.)"; fi
+    fi
 else
     detail "Error: $(printf '%s' "$VERIFY_OUT" | tail -2 | tr '\n' ' ')"
     if [ "$GPU_VENDOR" = nvidia ]; then
