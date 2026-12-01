@@ -759,7 +759,8 @@ DB_FILE="$(dirname "$CFG_HOST")/data/library.db"
 #
 #   emby_settings store <db> <xml>           -> "db" or "xml": where this Emby keeps them
 #   emby_settings plan  <store> <path> <out> -> "label<TAB>now<TAB>after" rows, the new
-#                                               value in <out>; exit 1: nothing to change
+#                                               value in <out>; exit 1: nothing to change;
+#                                               exit 3: Emby's newer settings model
 #   emby_settings write <store> <path> <new> -> saves <new> (Emby must be stopped)
 #   emby_settings mode  <store> <path>       -> HardwareAccelerationMode as saved now
 emby_settings() {
@@ -801,7 +802,8 @@ class JsonSettings:
 
 class XmlSettings:
     def __init__(self, path):
-        if os.path.exists(path) and os.path.getsize(path) > 0:
+        self.existed = os.path.exists(path) and os.path.getsize(path) > 0
+        if self.existed:
             try: self.root = ET.parse(path).getroot()
             except ET.ParseError as ex: fail(f"{path} is not valid XML ({ex})")
             if self.root.tag != "EncodingOptions": fail(f"{path} has root <{self.root.tag}>, not <EncodingOptions>")
@@ -830,6 +832,12 @@ if action == "mode":
 if action == "plan":
     store, path, out = args
     st = load(store, path)
+    # Emby's transcoding update (Basic / Advanced / Expert modes, settings per
+    # GPU, saved as differences from the defaults) drops this switch. Saved
+    # settings without it are that newer model: don't guess, change nothing.
+    # (An older Emby with no encoding.xml yet has nothing saved at all.)
+    if st.get("HardwareAccelerationMode") is None and getattr(st, "existed", True):
+        print("newer settings format without HardwareAccelerationMode", file=sys.stderr); sys.exit(3)
     on = lambda n: (st.get(n) or "").lower() == "true"
     MODES = {"0": "No", "1": "Yes, every codec Emby detects", "2": "Advanced, your own codec list"}
     def rows():
@@ -912,8 +920,17 @@ fi
 
 NEW_VALUE="$WORK_DIR/encoding.new"
 plan=$(emby_settings plan "$STORE" "$SETTINGS" "$NEW_VALUE" 2>"$WORK_DIR/enc.err"); rc=$?
-[ "$rc" -le 1 ] || settings_by_hand "$APP's settings couldn't be read: $(cat "$WORK_DIR/enc.err")"
-CHANGED=0
+CHANGED=0; NEW_MODEL=0
+if [ "$rc" = 3 ]; then
+    # Emby's newer transcoding settings: the script leaves them to Emby.
+    NEW_MODEL=1
+    echo ""
+    note "This Emby has the new transcoding settings from Emby's transcoding update (GPU-based Basic, Advanced and Expert modes). They no longer have the hardware acceleration switch this script sets, so the script leaves them alone instead of guessing."
+    say "Check them in Emby's server settings under Transcoding: hardware acceleration should be on. In Basic mode, Auto picks your GPU by itself."
+fi
+[ "$rc" -le 1 ] || [ "$rc" = 3 ] || settings_by_hand "$APP's settings couldn't be read: $(cat "$WORK_DIR/enc.err")"
+# Everything from here to the detection report only applies to the older settings.
+if [ "$NEW_MODEL" = 0 ]; then
 echo ""
 printf '    %s%-23s %-28s %s%s\n' "$D" "" "Now" "After" "$N"
 while IFS=$'\t' read -r label before after; do
@@ -993,6 +1010,7 @@ else
         todo "After restarting, Emby's hardware acceleration reads '${mode_now:-unknown}'. Set 'Enable hardware acceleration when available' to Yes in Emby's server settings under Transcoding."
     fi
 fi
+fi   # NEW_MODEL = 0
 
 # ── What Emby's own hardware detection found ───────────────────────────────
 # At every start Emby runs its detection (ffdetect) and writes the result to
@@ -1039,6 +1057,15 @@ for section in ("VideoDecoders", "VideoEncoders"):
         count[fw] = count.get(fw, 0) + 1
         if ((c.get("CodecDeviceInfo") or {}).get("Capabilities") or {}).get("SupportsNativeToneMapping"):
             native.add(fw)
+# The format this reads: VideoDecoders/VideoEncoders with per-codec
+# capabilities and an FFmpegOpenCl test. Emby's transcoding update rewrote the
+# log; anything else is reported as a newer format rather than misread.
+def has_caps(c):
+    return isinstance(c, dict) and "SupportsNativeToneMapping" in (((c.get("CodecDeviceInfo") or {}).get("Capabilities")) or {})
+known = isinstance(d.get("VideoDecoders"), dict) and (
+    "FFmpegOpenCl" in d or any(has_caps(c) for sec in ("VideoDecoders", "VideoEncoders") for c in (d.get(sec) or {}).values()))
+if not known:
+    print("newformat\t" + str(d.get("ApplicationVersion", ""))); sys.exit(0)
 lines = (d.get("FFmpegOpenCl") or {}).get("Lines") or []
 platform = next((l.split("Platform Name:", 1)[1].split(",")[0].strip() for l in lines if "Platform Name:" in l), "")
 qsv_ocl_broken = any("QSV to OpenCL mapping not usable" in l for l in lines)
@@ -1055,6 +1082,10 @@ PY
     field() { printf '%s\n' "$report" | awk -F'\t' -v k="$1" '$1 == k { print $2 }'; }
     if [ -n "$(field error)" ]; then
         note "Couldn't read Emby's hardware detection log: $(field error)."
+    elif printf '%s\n' "$report" | grep -q '^newformat'; then
+        TM_SUMMARY="Set up by Emby (see its Transcoding page)"
+        v=$(field newformat)
+        note "This detection log${v:+ (Emby $v)} is in the newer format from Emby's transcoding update, which this script doesn't read yet, so it can't report codecs or tone mapping here. Emby's Transcoding page shows the GPUs it found and their tone-mapping filters."
     else
         codecs=$(field codecs); native=$(field native); opencl=$(field opencl)
         if [ -n "$codecs" ]; then ok "Hardware codecs found: $codecs"
