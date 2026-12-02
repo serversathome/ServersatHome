@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # ============================================================================
 # Jellyfin hardware transcoding, set up automatically, for a Jellyfin that is
-# already running in Docker (the GPU step of arr-complete.sh on its own).
+# already running, in Docker or installed directly on the machine (the
+# jellyfin package, run as a systemd service). It is also the GPU step of
+# arr-complete.sh.
 #
 # What it does, in order:
-#   1. Finds your Jellyfin container (any image whose name is "jellyfin":
-#      linuxserver, the official jellyfin/jellyfin, hotio, ...).
+#   1. Finds Jellyfin: a container (any image whose name is "jellyfin":
+#      linuxserver, the official jellyfin/jellyfin, hotio, ...) or the
+#      jellyfin service. With several, it asks which.
 #   2. Detects every GPU (NVIDIA, Intel or AMD, dedicated or integrated).
 #      Jellyfin transcodes on one: with several, it asks which (or --gpu),
 #      recommending the one Jellyfin already uses, else NVIDIA, then a
@@ -29,25 +32,34 @@
 #   5. Sets Dashboard > Playback > Transcoding to exactly what the GPU can
 #      do (acceleration type, device, decode codecs, 10-bit, HEVC/AV1 encode,
 #      Intel low-power encoders, HDR tone mapping) by editing Jellyfin's
-#      encoding.xml while the container is briefly stopped. No Jellyfin
+#      encoding.xml while Jellyfin is briefly stopped. No Jellyfin
 #      login or API key needed; every other setting in the file is kept and
 #      a backup is left next to it.
 #
+# Installed Jellyfin (no container): steps 3 and 4 work on the machine
+# itself. The test runs Jellyfin's ffmpeg directly; for Intel/AMD the
+# jellyfin user is added to the groups that own the GPU's devices (usermod);
+# with several NVIDIA cards a systemd drop-in sets CUDA_VISIBLE_DEVICES to
+# the chosen one. Then Jellyfin's ffmpeg is run as the jellyfin user to check.
+#
 # Intel on the linuxserver image: if full HDR tone mapping (OpenCL) is
 # missing, the script says how to add linuxserver's jellyfin-opencl-intel mod.
+# Installed Jellyfin: it suggests the intel-opencl-icd package.
 #
 # Safe to re-run. Nothing is changed without asking (unless --yes).
 # Set NO_COLOR=1 for plain output.
 #
-# Works on any Linux host that runs Jellyfin in Docker: TrueNAS SCALE,
-# Ubuntu, Debian, a Proxmox VM (with the GPU passed through) or a Proxmox
-# LXC (with /dev/dri passed in). Needs bash, python3 and Docker.
+# Works on any Linux machine that runs Jellyfin: TrueNAS SCALE, Ubuntu,
+# Debian, a Proxmox VM (with the GPU passed through) or a Proxmox LXC (with
+# /dev/dri passed in). Needs bash and python3, plus Docker for a container.
 #
-# Run as root on the Docker host (TrueNAS shell, or any Linux Docker host):
+# Run as root where Jellyfin runs (TrueNAS shell, or any Linux machine):
 #   sudo su -c "wget -O jellyfin-hw-transcoding.sh https://raw.githubusercontent.com/serversathome/ServersatHome/refs/heads/main/jellyfin-hw-transcoding.sh && bash jellyfin-hw-transcoding.sh"
 #
 # Options:
 #   --container NAME   the Jellyfin container (asked if there are several)
+#   --native           Jellyfin installed directly on this machine (the
+#                      jellyfin systemd service) instead of a container
 #   --gpu ID           the GPU to use when there are several, e.g. renderD129
 #                      (Intel/AMD) or nvidia1 (NVIDIA); asked if not given
 #   --yes              answer yes to every question (non-interactive; with
@@ -86,11 +98,12 @@ todo() { TODO_LIST+=("$*"); warn "$*"; }
 
 usage() { awk 'NR > 2 && /^# =+$/ { exit } NR > 2' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 
-CONTAINER=""; ASSUME_YES=0; GPU_CHOICE=""
+CONTAINER=""; ASSUME_YES=0; GPU_CHOICE=""; FORCE_NATIVE=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --container) CONTAINER="${2:-}"; shift 2 ;;
         --container=*) CONTAINER="${1#*=}"; shift ;;
+        --native) FORCE_NATIVE=1; shift ;;
         --gpu) GPU_CHOICE="${2:-}"; shift 2 ;;
         --gpu=*) GPU_CHOICE="${1#*=}"; shift ;;
         -y|--yes) ASSUME_YES=1; shift ;;
@@ -184,54 +197,109 @@ PY
 }
 # ── Pre-flight ──────────────────────────────────────────────────────────────
 [ "$(id -u)" -eq 0 ] || die "Run this script as root (sudo su)."
-command -v docker  >/dev/null 2>&1 || die "Docker isn't installed on this machine. Run this script where Jellyfin's container runs (inside the VM or LXC on Proxmox)."
 command -v python3 >/dev/null 2>&1 || die "python3 isn't installed. Install it (Ubuntu/Debian/Proxmox: apt install python3) and run this script again."
-docker info >/dev/null 2>&1 || die "Docker isn't answering. Start it (Ubuntu/Debian: systemctl start docker; TrueNAS: enable the Apps service) and run this script again."
+# Jellyfin can run in a Docker container or be installed directly on this
+# machine (the jellyfin systemd service, e.g. from Jellyfin's apt repository,
+# also inside a Proxmox LXC). Docker is only needed for a container.
+DOCKER_OK=0
+command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && DOCKER_OK=1
+NATIVE_OK=0
+command -v systemctl >/dev/null 2>&1 && systemctl cat jellyfin.service >/dev/null 2>&1 && NATIVE_OK=1
 # Docker Compose v2 (docker compose) or the older standalone docker-compose.
 COMPOSE=()
-if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
-elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose); fi
+if [ "$DOCKER_OK" = 1 ]; then
+    if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
+    elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose); fi
+fi
 # In an LXC container (common on Proxmox) /sys shows the host's GPU even when
 # /dev/dri has not been passed into the container.
 IN_LXC=0
 { [ "$(systemd-detect-virt -c 2>/dev/null)" = lxc ] || grep -qa 'container=lxc' /proc/1/environ 2>/dev/null; } && IN_LXC=1
 
-# ── 1. The Jellyfin container ───────────────────────────────────────────────
-# Any container whose image repository is called "jellyfin" (tag and
+# ── 1. Finding Jellyfin ─────────────────────────────────────────────────────
+# Containers: any whose image repository is called "jellyfin" (tag and
 # registry ignored), so Jellyseerr, Jellystat and friends are not offered.
+# Installed on this machine: the jellyfin systemd service.
 echo ""
 echo "${B}Jellyfin hardware transcoding setup${N}"
 detail "Finds your GPU, tests what it can do, and sets Jellyfin up to use it. Nothing is changed without asking first."
 
-step 1 "Finding your Jellyfin container"
-if [ -z "$CONTAINER" ]; then
-    mapfile -t CANDIDATES < <(docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.State}}' | python3 -c '
+step 1 "Finding Jellyfin"
+MODE=""
+if [ "$FORCE_NATIVE" = 1 ]; then
+    [ "$NATIVE_OK" = 1 ] || die "--native: there's no jellyfin service (jellyfin.service) on this machine."
+    MODE=native
+elif [ -n "$CONTAINER" ]; then
+    MODE=docker
+else
+    CANDIDATES=()
+    if [ "$DOCKER_OK" = 1 ]; then
+        mapfile -t CANDIDATES < <(docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.State}}' | python3 -c '
 import re, sys
 for line in sys.stdin:
     name, image, state = line.rstrip("\n").split("\t")
     repo = re.sub(r"@.*$", "", image)
     repo = re.sub(r":[^/]*$", "", repo)
     if repo.rsplit("/", 1)[-1].lower() == "jellyfin":
-        print(f"{name}\t{image}\t{state}")')
+        print(f"docker\t{name}\t{image}\t{state}")')
+    fi
+    [ "$NATIVE_OK" = 1 ] && CANDIDATES+=("native"$'\t'"jellyfin"$'\t'"installed on this machine (jellyfin service)"$'\t'"$(systemctl is-active jellyfin 2>/dev/null)")
     case "${#CANDIDATES[@]}" in
-        0) die "No Jellyfin container found on this host (no container uses an image named 'jellyfin'). If yours has a different image, run the script with --container NAME." ;;
-        1) CONTAINER="${CANDIDATES[0]%%$'\t'*}" ;;
+        0) if [ "$DOCKER_OK" = 1 ]; then
+               die "No Jellyfin found: no container uses an image named 'jellyfin', and there's no jellyfin service on this machine. If your container has a different image, run the script with --container NAME."
+           elif command -v docker >/dev/null 2>&1; then
+               die "No jellyfin service on this machine, and Docker isn't answering, so containers couldn't be checked. Start Docker (Ubuntu/Debian: systemctl start docker; TrueNAS: enable the Apps service) and run this script again."
+           else
+               die "No Jellyfin found on this machine: no jellyfin service, and Docker isn't installed. Run this script where Jellyfin runs (inside the VM or LXC on Proxmox)."
+           fi ;;
+        1) pick=1 ;;
         *)
-            say "There are several Jellyfin containers here:"
+            say "There are several Jellyfin installs here:"
             for i in "${!CANDIDATES[@]}"; do
-                IFS=$'\t' read -r n img st <<<"${CANDIDATES[$i]}"
-                printf '    %d) %-20s %s%s%s\n' "$(( i + 1 ))" "$n" "$D" "$img, $st" "$N"
+                IFS=$'\t' read -r kind n img st <<<"${CANDIDATES[$i]}"
+                if [ "$kind" = native ]; then printf '    %d) %-20s %s%s%s\n' "$(( i + 1 ))" "Jellyfin" "$D" "$img, $st" "$N"
+                else printf '    %d) %-20s %s%s%s\n' "$(( i + 1 ))" "$n" "$D" "container: $img, $st" "$N"; fi
             done
-            [ "$ASSUME_YES" = 1 ] && die "There are several Jellyfin containers; pick one with --container NAME."
+            [ "$ASSUME_YES" = 1 ] && die "There are several Jellyfin installs; pick one with --container NAME or --native."
             while :; do
                 read -rp "    Which one should be set up? [1-${#CANDIDATES[@]}] " pick
-                if [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#CANDIDATES[@]}" ]; then
-                    CONTAINER="${CANDIDATES[$(( pick - 1 ))]%%$'\t'*}"; break
-                fi
+                if [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#CANDIDATES[@]}" ]; then break; fi
             done ;;
     esac
+    IFS=$'\t' read -r MODE CONTAINER _ _ <<<"${CANDIDATES[$(( pick - 1 ))]}"
 fi
-docker inspect "$CONTAINER" >/dev/null 2>&1 || die "There is no container called '$CONTAINER'."
+if [ "$MODE" = docker ]; then
+    command -v docker >/dev/null 2>&1 || die "Docker isn't installed on this machine. Run this script where Jellyfin's container runs (inside the VM or LXC on Proxmox)."
+    [ "$DOCKER_OK" = 1 ] || die "Docker isn't answering. Start it (Ubuntu/Debian: systemctl start docker; TrueNAS: enable the Apps service) and run this script again."
+    docker inspect "$CONTAINER" >/dev/null 2>&1 || die "There is no container called '$CONTAINER'."
+fi
+
+# native_facts -> N_USER, N_STATE, N_FFMPEG, CFG_HOST (the settings folder)
+# and C_NV_ENVDEV (a CUDA_VISIBLE_DEVICES already set for the service), read
+# from the service's settings: systemd, then /etc/default/jellyfin (Debian,
+# Ubuntu) or /etc/sysconfig/jellyfin (Fedora), then the usual folders.
+native_facts() {
+    local envs d
+    N_USER=$(systemctl show -p User --value jellyfin 2>/dev/null); N_USER=${N_USER:-jellyfin}
+    N_STATE=$(systemctl is-active jellyfin 2>/dev/null)
+    envs="$(systemctl show -p Environment --value jellyfin 2>/dev/null | tr ' ' '\n'; grep -hE '^[A-Z_]+=' /etc/default/jellyfin /etc/sysconfig/jellyfin 2>/dev/null)"
+    N_CFGDIR=$(printf '%s\n' "$envs" | sed -n 's/^JELLYFIN_CONFIG_DIR=//p' | tr -d '"'"'" | tail -1)
+    N_FFMPEG=$(printf '%s\n' "$envs" | sed -n 's/.*--ffmpeg=\([^ "'"'"']*\).*/\1/p' | tail -1)
+    N_FFMPEG=${N_FFMPEG:-/usr/lib/jellyfin-ffmpeg/ffmpeg}
+    C_NV_ENVDEV=$(printf '%s\n' "$envs" | sed -n 's/^CUDA_VISIBLE_DEVICES=//p' | tr -d '"'"'" | tail -1)
+    C_NV_IDS=""
+    CFG_HOST=""
+    for d in ${N_CFGDIR:+"$N_CFGDIR"} /etc/jellyfin /var/lib/jellyfin/config /var/lib/jellyfin; do
+        [ -f "$d/system.xml" ] && { CFG_HOST="$d"; break; }
+    done
+}
+if [ "$MODE" = native ]; then
+    native_facts
+    ok "Found ${B}Jellyfin installed on this machine${N} (service jellyfin, runs as user $N_USER)$([ "$N_STATE" = active ] || echo ", currently ${N_STATE:-stopped}")"
+    [ -x "$N_FFMPEG" ] || die "Jellyfin's ffmpeg isn't at $N_FFMPEG. Jellyfin needs its own ffmpeg build: install the jellyfin-ffmpeg package (on Debian/Ubuntu it comes with the jellyfin package) and run this script again."
+    detail "Jellyfin's ffmpeg: $N_FFMPEG"
+    [ -n "$CFG_HOST" ] && detail "Settings folder: $CFG_HOST"
+fi
 
 # inspect_container -> sets C_* from docker inspect (image, state, GPU access,
 # compose labels, user, how to reach port 8096).
@@ -277,11 +345,28 @@ for k, v in out.items():
     [ -n "$facts" ] || die "Could not read 'docker inspect $CONTAINER'."
     eval "$facts"
 }
-inspect_container
-JELLYFIN_IMAGE="$C_IMAGE"
-ok "Found ${B}$CONTAINER${N}$([ "$C_STATE" = running ] || echo " (currently $C_STATE)")"
-detail "Image: $JELLYFIN_IMAGE"
-[ -n "$C_PROJECT" ] && detail "Started by Docker Compose: ${C_FILES:-compose file not recorded}"
+JELLYFIN_IMAGE=""; C_MOUNTS="[]"; C_CFGDIR=""
+if [ "$MODE" = docker ]; then
+    inspect_container
+    JELLYFIN_IMAGE="$C_IMAGE"
+    ok "Found ${B}$CONTAINER${N}$([ "$C_STATE" = running ] || echo " (currently $C_STATE)")"
+    detail "Image: $JELLYFIN_IMAGE"
+    [ -n "$C_PROJECT" ] && detail "Started by Docker Compose: ${C_FILES:-compose file not recorded}"
+fi
+
+# Stopping, starting and reading the log, for a container or the service.
+srv_stop()  { if [ "$MODE" = docker ]; then docker stop -t 60 "$CONTAINER" >/dev/null; else systemctl stop jellyfin; fi; }
+srv_start() { if [ "$MODE" = docker ]; then docker start "$CONTAINER" >/dev/null; else systemctl start jellyfin; fi; }
+# srv_started_since <epoch> -> 0 once Jellyfin has logged "Startup complete" since then
+srv_started_since() {
+    if [ "$MODE" = docker ]; then docker logs --since "$1" "$CONTAINER" 2>&1 | grep -q 'Startup complete'
+    else
+        journalctl -u jellyfin --since "@$1" --no-pager 2>/dev/null | grep -q 'Startup complete' \
+            || find /var/log/jellyfin -maxdepth 1 -name '*.log' -newermt "@$1" -exec grep -lq 'Startup complete' {} + 2>/dev/null
+    fi
+}
+if [ "$MODE" = docker ]; then SRV_LOG_HINT="docker logs $CONTAINER"; SRV_WHAT="'$CONTAINER'"
+else SRV_LOG_HINT="journalctl -u jellyfin"; SRV_WHAT="the jellyfin service"; fi
 
 # ── 2. GPU detection ────────────────────────────────────────────────────────
 #   NVIDIA : needs the NVIDIA driver on the host (TrueNAS: Apps > Settings >
@@ -319,7 +404,7 @@ find_gpus() {
         if [ "$IN_LXC" = 1 ]; then
             GPU_NOTE="This is an LXC container: the host has a GPU, but $missing hasn't been passed into this container. On Proxmox: select the LXC, then Resources > Add > Device Passthrough, add ${missing%% *} (and /dev/dri/card0), restart the LXC and run this script again."
         else
-            GPU_NOTE="A GPU is listed, but $missing doesn't exist on this machine, so Docker can't hand it to Jellyfin."
+            GPU_NOTE="A GPU is listed, but $missing doesn't exist on this machine, so Jellyfin can't use it."
         fi
     fi
 }
@@ -338,9 +423,11 @@ gpu_label() {   # a line for the list: name, kind, ID
 # or the NVIDIA card the container is given. Read from the host side only.
 saved_gpu_id() {
     local saved accel dev pinned rec
-    saved=$(python3 - "$C_MOUNTS" "$C_CFGDIR" <<'PY'
+    saved=$(python3 - "$C_MOUNTS" "$C_CFGDIR" "${MODE/docker/}${CFG_HOST:+:$CFG_HOST}" <<'PY'
 import json, os, sys, xml.etree.ElementTree as ET
-mounts, cfgdir = json.loads(sys.argv[1]), sys.argv[2]
+mounts, cfgdir, native = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+if native.startswith("native:"):   # installed Jellyfin: the folder itself
+    mounts, cfgdir = [{"src": native[7:], "dst": "/n"}], "/n"
 def host(d):
     d, best = d.rstrip("/"), None
     for m in mounts:
@@ -454,8 +541,8 @@ elif [ -n "$NV_PIN" ]; then detail "Card: $GPU_ID ($GPU_NV_UUID); only this card
 GPU_ACCEL=""; GPU_DEC=""; GPU_ENC=""; GPU_HEVC10=0; GPU_VP9_10=0; GPU_REXT10=0; GPU_REXT12=0; GPU_LP=""; GPU_TONEMAP=0; GPU_VPP=0; GPU_DRIVER=""
 PROBE_VAAPI=$(cat <<'EOF'
 set +e
-FF=/usr/lib/jellyfin-ffmpeg/ffmpeg; VI=/usr/lib/jellyfin-ffmpeg/vainfo
-[ -x "$FF" ] || { echo "no jellyfin-ffmpeg at $FF in this image"; exit 3; }
+FF=${FF:-/usr/lib/jellyfin-ffmpeg/ffmpeg}; VI=$(dirname "$FF")/vainfo
+[ -x "$FF" ] || { echo "no jellyfin-ffmpeg at $FF"; exit 3; }
 [ -x "$VI" ] || VI=$(command -v vainfo)
 timeout 60 "$VI" --display drm --device "$RENDER" 2>&1 | sed 's/^/vainfo: /'
 QSV=0
@@ -496,8 +583,8 @@ EOF
 )
 PROBE_NVIDIA=$(cat <<'EOF'
 set +e
-FF=/usr/lib/jellyfin-ffmpeg/ffmpeg; T=$(mktemp -d); cd "$T" || exit 1
-[ -x "$FF" ] || { echo "no jellyfin-ffmpeg at $FF in this image"; exit 3; }
+FF=${FF:-/usr/lib/jellyfin-ffmpeg/ffmpeg}; T=$(mktemp -d); cd "$T" || exit 1
+[ -x "$FF" ] || { echo "no jellyfin-ffmpeg at $FF"; exit 3; }
 SRC="-f lavfi -i testsrc2=s=320x240:r=25:d=0.4"
 enc() { timeout 60 "$FF" -v error -y $SRC -c:v "$1" -f null - >/dev/null 2>&1; }
 mk()  { local f="$1"; shift; timeout 90 "$FF" -v error -y $SRC "$@" "$f" >/dev/null 2>&1 && [ -s "$f" ]; }
@@ -532,15 +619,27 @@ decode_summary() {
 }
 probe_gpu() {
     local out rc
+    if [ "$MODE" = native ]; then
+        # Installed Jellyfin: run its ffmpeg directly (as root, to measure the
+        # GPU; step 4 then checks Jellyfin's own user can use it).
+        say "Running a quick test with Jellyfin's own ffmpeg. This takes a minute or so, and nothing is left behind."
+        if [ "$GPU_VENDOR" = nvidia ]; then
+            out=$(timeout 900 env FF="$N_FFMPEG" ${NV_PIN:+CUDA_VISIBLE_DEVICES=$NV_PIN} bash -c "$PROBE_NVIDIA" 2>&1)
+        else
+            out=$(timeout 900 env FF="$N_FFMPEG" RENDER="$GPU_RENDER" bash -c "$PROBE_VAAPI" 2>&1)
+        fi
+    else
     say "Running a quick test with Jellyfin's own ffmpeg in a temporary container. This takes a minute or so, and nothing is left behind."
     case "$GPU_VENDOR" in
         nvidia) out=$(timeout 900 docker run --rm -u 0 --gpus "${NV_PIN:+device=}${NV_PIN:-all}" -e NVIDIA_DRIVER_CAPABILITIES=all --entrypoint /bin/bash "$JELLYFIN_IMAGE" -c "$PROBE_NVIDIA" 2>&1) ;;
         *)      out=$(timeout 900 docker run --rm -u 0 --device /dev/dri:/dev/dri -e RENDER="$GPU_RENDER" --entrypoint /bin/bash "$JELLYFIN_IMAGE" -c "$PROBE_VAAPI" 2>&1) ;;
     esac
+    fi
     rc=$?
     if [ $rc -ne 0 ]; then
         GPU_NOTE="The GPU test couldn't run (exit code $rc): $(printf '%s' "$out" | grep -v '^vainfo:' | tail -2 | tr '\n' ' ')"
-        [ "$GPU_VENDOR" = nvidia ] && GPU_NOTE+=" Is the NVIDIA Container Toolkit installed? To fix: $NVIDIA_DRIVER_HINT."
+        if [ "$GPU_VENDOR" = nvidia ] && [ "$MODE" = docker ]; then GPU_NOTE+=" Is the NVIDIA Container Toolkit installed? To fix: $NVIDIA_DRIVER_HINT."
+        elif [ "$GPU_VENDOR" = nvidia ]; then GPU_NOTE+=" Is the NVIDIA driver installed and working (nvidia-smi)?"; fi
         return 1
     fi
     local parsed
@@ -678,7 +777,8 @@ EOF
                   capabilities: [gpu, compute, utility, video]
 EOF
         echo ""
-        detail "Started with docker run instead? Use: --gpus '\"${NV_PIN:+device=$NV_PIN,}${NV_PIN:-all,}capabilities=compute,utility,video\"'"
+        if [ -n "$NV_PIN" ]; then detail "Started with docker run instead? Use: --gpus '\"device=$NV_PIN,capabilities=compute,utility,video\"'"
+        else detail "Started with docker run instead? Use: --gpus 'all,\"capabilities=compute,utility,video\"'"; fi
     else
         local g x n
         echo "        group_add:"
@@ -916,6 +1016,8 @@ gpu_in_container() {
     fi
 }
 step 4 "Giving Jellyfin access to the GPU"
+NEED_RESTART=0; MOD_ADDED=0
+if [ "$MODE" = docker ]; then
 if gpu_in_container; then HAS_GPU=1; else HAS_GPU=0; fi
 # Full HDR tone mapping (HLG, Dolby Vision) needs OpenCL. linuxserver's image
 # leaves Intel's OpenCL runtime out and offers it as a mod, installed when the
@@ -1067,6 +1169,87 @@ if [ "$GPU_VENDOR" != nvidia ] && [ "$GPU_TONEMAP" != 1 ]; then
     fi
 fi
 
+else
+# ── Installed Jellyfin: the jellyfin user needs the GPU's groups ────────────
+# A service has no compose file: for Intel/AMD, Jellyfin's user must be in
+# the groups that own the render and card nodes; NVIDIA's device nodes are
+# open to every user. With several NVIDIA cards, a systemd drop-in sets
+# CUDA_VISIBLE_DEVICES so Jellyfin (which uses the first card it sees) gets
+# the chosen one. Then Jellyfin's ffmpeg is run as that user to check.
+GPU_CHANGED=0
+native_run() { timeout 120 runuser -u "$N_USER" -- env ${NV_PIN:+CUDA_VISIBLE_DEVICES=$NV_PIN} "$@"; }
+if [ "$GPU_VENDOR" = nvidia ]; then
+    if [ -z "$NV_PIN" ]; then
+        ok "NVIDIA cards need no extra access for a service; the driver handles it."
+    elif [ "$C_NV_ENVDEV" = "$NV_PIN" ]; then
+        ok "The jellyfin service already uses only the chosen card ($GPU_ID)."
+    else
+        DROPIN=/etc/systemd/system/jellyfin.service.d/hw-transcoding.conf
+        say "Jellyfin uses the first NVIDIA card it sees. To make it use $GPU_ID, the jellyfin service gets CUDA_VISIBLE_DEVICES=$NV_PIN, in a small systemd file: $DROPIN"
+        if confirm "Add it? Jellyfin restarts at the end, and anything playing will stop."; then
+            mkdir -p "$(dirname "$DROPIN")"
+            printf '# Added by jellyfin-hw-transcoding.sh: the NVIDIA card Jellyfin transcodes on.\n[Service]\nEnvironment=CUDA_VISIBLE_DEVICES=%s\n' "$NV_PIN" > "$DROPIN"
+            systemctl daemon-reload
+            ok "The jellyfin service now uses only $GPU_ID."
+            NEED_RESTART=1; GPU_CHANGED=1
+        else
+            todo "Jellyfin may transcode on another NVIDIA card. To pin it to $GPU_ID: put 'Environment=CUDA_VISIBLE_DEVICES=$NV_PIN' under [Service] in $DROPIN, then run: systemctl daemon-reload && systemctl restart jellyfin"
+        fi
+    fi
+else
+    # Groups that own the chosen GPU's devices, unless the device is open to everyone.
+    user_gids=" $(id -G "$N_USER" 2>/dev/null) "
+    missing=(); names=()
+    for node in "$GPU_RENDER" "$CARD_NODE"; do
+        [ -n "$node" ] && [ -e "$node" ] || continue
+        [ "$(( 0$(stat -c '%a' "$node") & 6 ))" -eq 6 ] && continue
+        gid=$(stat -c '%g' "$node")
+        [[ "$user_gids" == *" $gid "* ]] && continue
+        [[ " ${missing[*]} " == *" $gid "* ]] && continue
+        missing+=("$gid")
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+        ok "The $N_USER user is already allowed to use $GPU_RENDER."
+    elif [ "$IN_LXC" = 1 ] && [[ " ${missing[*]} " == *" 65534 "* ]]; then
+        warn "$GPU_RENDER belongs to 'nobody' inside this LXC, so no group can open it. That happens when an unprivileged LXC gets the device without a group."
+        say "On Proxmox: select the LXC, then Resources, edit the Device Passthrough for $GPU_RENDER and set its GID to the render group's GID inside the LXC ($(getent group render | cut -d: -f3 || echo 'see: getent group render')). Restart the LXC and run this script again."
+        exit 1
+    else
+        for gid in "${missing[@]}"; do gname=$(getent group "$gid" | cut -d: -f1); names+=("${gname:-$gid}"); done
+        say "The $N_USER user isn't in the group(s) that own $GPU_RENDER: $(for i in "${!missing[@]}"; do printf '%s%s (%s)' "$([ "$i" -gt 0 ] && echo ', ')" "${names[$i]}" "${missing[$i]}"; done)."
+        GROUP_LIST=$(IFS=,; echo "${names[*]}")
+        if confirm "Add the $N_USER user to $GROUP_LIST? Jellyfin restarts at the end so it picks up the new groups, and anything playing will stop."; then
+            usermod -aG "$GROUP_LIST" "$N_USER" || die "Couldn't add $N_USER to $GROUP_LIST. Run: usermod -aG $GROUP_LIST $N_USER"
+            ok "$N_USER is now in $GROUP_LIST."
+            NEED_RESTART=1; GPU_CHANGED=1
+        else
+            echo ""
+            say "Okay. To do it by hand: usermod -aG $GROUP_LIST $N_USER && systemctl restart jellyfin. Then run this script again to finish the setup."
+            exit 1
+        fi
+    fi
+fi
+# Check: Jellyfin's ffmpeg, run as the jellyfin user (with any new groups),
+# can open the GPU.
+if [ "$GPU_VENDOR" = nvidia ]; then
+    c=h264; [[ ",$GPU_ENC," == *,h264,* ]] || c="${GPU_ENC%%,*}"
+    if [ -n "$c" ]; then check=("$N_FFMPEG" -v error -f lavfi -i testsrc2=s=320x240:r=25:d=0.2 -c:v "${c}_nvenc" -f null -)
+    else check=("$N_FFMPEG" -v error -init_hw_device cuda=cu -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -); fi
+else
+    check=("$N_FFMPEG" -v error -init_hw_device "vaapi=va:$GPU_RENDER" -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -)
+fi
+if VERIFY_OUT=$(native_run "${check[@]}" 2>&1); then
+    ok "Checked as the $N_USER user: Jellyfin's ffmpeg can use the GPU."
+else
+    detail "Error: $(printf '%s' "$VERIFY_OUT" | tail -2 | tr '\n' ' ')"
+    if [ "$GPU_VENDOR" = nvidia ]; then
+        die "Jellyfin's ffmpeg can't use the NVIDIA card as the $N_USER user. Check that the NVIDIA driver works (nvidia-smi) and that /dev/nvidia* are readable by everyone."
+    else
+        die "Jellyfin's ffmpeg can't open $GPU_RENDER as the $N_USER user. Check its groups (id $N_USER) against the device's group (ls -l $GPU_RENDER)."
+    fi
+fi
+fi   # MODE
+
 # ── 5. Transcoding settings ─────────────────────────────────────────────────
 # Dashboard > Playback > Transcoding is stored in encoding.xml in Jellyfin's
 # config directory ($JELLYFIN_CONFIG_DIR: /config/config in the official
@@ -1074,10 +1257,6 @@ fi
 # container's volume while Jellyfin is stopped (a running Jellyfin would
 # overwrite it), changing only the hardware fields.
 step 5 "Updating Jellyfin's transcoding settings"
-CFG_IN=""
-for d in ${C_CFGDIR:+"$C_CFGDIR"} /config/config /config; do
-    docker exec "$CONTAINER" test -f "$d/system.xml" 2>/dev/null && { CFG_IN="$d"; break; }
-done
 settings_by_hand() {
     onoff() { [[ ",$GPU_ENC," == *,$1,* ]] && echo on || echo off; }
     echo ""
@@ -1094,6 +1273,13 @@ settings_by_hand() {
     printf '    %-26s %s\n' "Enable tone mapping" "$([ "$GPU_TONEMAP" = 1 ] && echo on || echo off)"
     exit 1
 }
+if [ "$MODE" = native ]; then
+    [ -n "$CFG_HOST" ] || settings_by_hand "Couldn't find Jellyfin's settings folder (with system.xml) in ${N_CFGDIR:+$N_CFGDIR, }/etc/jellyfin or /var/lib/jellyfin."
+else
+CFG_IN=""
+for d in ${C_CFGDIR:+"$C_CFGDIR"} /config/config /config; do
+    docker exec "$CONTAINER" test -f "$d/system.xml" 2>/dev/null && { CFG_IN="$d"; break; }
+done
 [ -n "$CFG_IN" ] || settings_by_hand "Couldn't find Jellyfin's config folder inside '$CONTAINER'."
 # Host path of that directory, from the container's mounts (longest match).
 CFG_HOST=$(CFG_IN="$CFG_IN" python3 -c '
@@ -1108,6 +1294,7 @@ if best:
     print(best["src"].rstrip("/") + d[len(best["dst"].rstrip("/")):])' "$C_MOUNTS")
 [ -n "$CFG_HOST" ] && [ -f "$CFG_HOST/system.xml" ] \
     || settings_by_hand "Jellyfin's config folder ($CFG_IN) isn't on a volume this script can reach."
+fi
 ENC_FILE="$CFG_HOST/encoding.xml"
 detail "Settings file: $ENC_FILE"
 
@@ -1212,13 +1399,22 @@ done <<<"$plan"
 if [ "$rc" = 1 ]; then
     echo ""
     ok "Jellyfin is already set up this way, so nothing needs changing."
+    if [ "$NEED_RESTART" = 1 ]; then
+        # Step 4 changed the service's groups or NVIDIA card: restart to apply.
+        since=$(date +%s)
+        say "Restarting Jellyfin so it picks up the GPU access from step 4..."
+        systemctl restart jellyfin || todo "Couldn't restart the jellyfin service. Run: systemctl restart jellyfin"
+        wait_for "Jellyfin to finish starting" 240 srv_started_since "$since" \
+            && ok "Jellyfin is back up." \
+            || todo "Jellyfin hasn't finished starting after 4 minutes. Check its log with: $SRV_LOG_HINT"
+    fi
 else
     confirm "Apply these settings? Jellyfin will be stopped for a few seconds while they're saved, and anything playing will stop. A backup of the old settings is kept." \
         || { echo ""; say "Okay, nothing was changed."; exit 0; }
     echo ""
     since=$(date +%s)
     say "Stopping Jellyfin..."
-    docker stop -t 60 "$CONTAINER" >/dev/null || die "Couldn't stop '$CONTAINER'. Nothing was changed."
+    srv_stop || die "Couldn't stop $SRV_WHAT. Nothing was changed."
     BACKUP=""
     if [ -f "$ENC_FILE" ]; then
         BACKUP="$ENC_FILE.bak-$(date +%Y%m%d-%H%M%S)"
@@ -1236,16 +1432,16 @@ else
     ok "Settings saved."
     [ -n "$BACKUP" ] && detail "Backup of the old settings: $BACKUP"
     say "Starting Jellyfin..."
-    if ! docker start "$CONTAINER" >/dev/null; then
+    if ! srv_start; then
         [ -n "$BACKUP" ] && cat "$BACKUP" > "$ENC_FILE"
-        docker start "$CONTAINER" >/dev/null
+        srv_start
         die "Jellyfin didn't start with the new settings, so ${BACKUP:+the old settings were put back and }it was started again."
     fi
     CHANGED=1
     # Jellyfin logs "Startup complete" once it has loaded its configuration;
     # a file it could not read would be reset to defaults, so read it back.
-    wait_for "Jellyfin to finish starting" 240 bash -c "docker logs --since $since $(printf '%q' "$CONTAINER") 2>&1 | grep -q 'Startup complete'" \
-        || todo "Jellyfin hasn't finished starting after 4 minutes. Check its log with: docker logs $CONTAINER"
+    wait_for "Jellyfin to finish starting" 240 srv_started_since "$since" \
+        || todo "Jellyfin hasn't finished starting after 4 minutes. Check its log with: $SRV_LOG_HINT"
     accel_now=$(python3 -c 'import sys, xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("HardwareAccelerationType") or "")' "$ENC_FILE" 2>/dev/null)
     if [ "$accel_now" = "$GPU_ACCEL" ]; then
         ok "Jellyfin is back up and using $(accel_name "$GPU_ACCEL")."
@@ -1275,7 +1471,13 @@ printf '    %-9s %s\n' "HDR" "$(gpu_tonemap_summary)"
 if [ "$GPU_VENDOR" = intel ] && [ "$GPU_TONEMAP" != 1 ]; then
     echo ""
     echo "  ${B}${Y}💡 Tip: get full HDR tone mapping${N}"
-    if [[ "$JELLYFIN_IMAGE" == *linuxserver/jellyfin* ]]; then
+    if [ "$MODE" = native ]; then
+        say "Only HDR10 videos are tone mapped right now (by Intel's driver). HLG and Dolby Vision videos will look washed out when transcoded for SDR screens. Intel's OpenCL runtime fixes that. On Debian/Ubuntu, install it with:"
+        echo ""
+        echo "        ${B}apt install intel-opencl-icd${N}"
+        echo ""
+        say "Then run this script again. It'll find OpenCL and turn on full tone mapping."
+    elif [[ "$JELLYFIN_IMAGE" == *linuxserver/jellyfin* ]]; then
         MOD="linuxserver/mods:jellyfin-opencl-intel"
         if [[ "$C_MODS" == *jellyfin-opencl-intel* ]]; then
             say "The jellyfin-opencl-intel mod is already set, but OpenCL still doesn't work in the container. The mod installs when the container starts: check 'docker logs $CONTAINER' for errors from it, then run this script again."
