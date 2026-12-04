@@ -546,19 +546,19 @@ FF=${FF:-/usr/lib/jellyfin-ffmpeg/ffmpeg}; VI=$(dirname "$FF")/vainfo
 [ -x "$VI" ] || VI=$(command -v vainfo)
 timeout 60 "$VI" --display drm --device "$RENDER" 2>&1 | sed 's/^/vainfo: /'
 QSV=0
-timeout 60 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -init_hw_device qsv=qs@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1 && { echo qsv=1; QSV=1; }
-timeout 60 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -init_hw_device opencl=ocl@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1 && echo opencl=1
+timeout 60 "$FF" -nostdin -v error -init_hw_device vaapi=va:"$RENDER" -init_hw_device qsv=qs@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1 && { echo qsv=1; QSV=1; }
+timeout 60 "$FF" -nostdin -v error -init_hw_device vaapi=va:"$RENDER" -init_hw_device opencl=ocl@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1 && echo opencl=1
 # Real encodes, with the rate control Jellyfin uses (VBR). vainfo lists an
 # encoder profile whether or not it works: low-power (VDEnc) encoding on
 # older Intel generations needs the i915 HuC firmware, and only an actual
 # encode shows whether it is there.
 enc_test() {  # enc_test <h264|hevc|av1> <low_power 0|1>
     if [ "$QSV" = 1 ]; then
-        timeout 90 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -init_hw_device qsv=qs@va -filter_hw_device qs \
+        timeout 90 "$FF" -nostdin -v error -init_hw_device vaapi=va:"$RENDER" -init_hw_device qsv=qs@va -filter_hw_device qs \
             -f lavfi -i "testsrc2=s=320x240:r=25:d=0.4" -vf "format=nv12,hwupload=extra_hw_frames=64" \
             -c:v "${1}_qsv" -preset veryfast -low_power "$2" -b:v 2M -maxrate 2M -bufsize 4M -f null - >/dev/null 2>&1
     else
-        timeout 90 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -filter_hw_device va \
+        timeout 90 "$FF" -nostdin -v error -init_hw_device vaapi=va:"$RENDER" -filter_hw_device va \
             -f lavfi -i "testsrc2=s=320x240:r=25:d=0.4" -vf "format=nv12,hwupload" \
             -c:v "${1}_vaapi" -low_power "$2" -b:v 2M -maxrate 2M -f null - >/dev/null 2>&1
     fi
@@ -571,11 +571,11 @@ done
 # mastering-display metadata, so make a tiny one with libx265 first. This is
 # the filter chain Jellyfin uses for "Enable VPP Tone mapping".
 T=$(mktemp -d)
-if timeout 90 "$FF" -v error -y -f lavfi -i "testsrc2=s=320x240:r=25:d=0.4" -pix_fmt yuv420p10le -c:v libx265 \
+if timeout 90 "$FF" -nostdin -v error -y -f lavfi -i "testsrc2=s=320x240:r=25:d=0.4" -pix_fmt yuv420p10le -c:v libx265 \
      -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc \
      -x265-params "log-level=none:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400" \
      "$T/hdr10.mp4" >/dev/null 2>&1; then
-    timeout 60 "$FF" -v error -init_hw_device vaapi=va:"$RENDER" -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi \
+    timeout 60 "$FF" -nostdin -v error -init_hw_device vaapi=va:"$RENDER" -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi \
         -i "$T/hdr10.mp4" -vf "tonemap_vaapi=format=nv12:p=bt709:t=bt709:m=bt709" -f null - >/dev/null 2>&1 && echo vpp_tonemap=1
 else echo vpp_untested=1; fi
 rm -rf "$T"; exit 0
@@ -586,9 +586,9 @@ set +e
 FF=${FF:-/usr/lib/jellyfin-ffmpeg/ffmpeg}; T=$(mktemp -d); cd "$T" || exit 1
 [ -x "$FF" ] || { echo "no jellyfin-ffmpeg at $FF"; exit 3; }
 SRC="-f lavfi -i testsrc2=s=320x240:r=25:d=0.4"
-enc() { timeout 60 "$FF" -v error -y $SRC -c:v "$1" -f null - >/dev/null 2>&1; }
-mk()  { local f="$1"; shift; timeout 90 "$FF" -v error -y $SRC "$@" "$f" >/dev/null 2>&1 && [ -s "$f" ]; }
-dec() { timeout 60 "$FF" -v error -c:v "$1" -i "$2" -f null - >/dev/null 2>&1; }
+enc() { timeout 60 "$FF" -nostdin -v error -y $SRC -c:v "$1" -f null - >/dev/null 2>&1; }
+mk()  { local f="$1"; shift; timeout 90 "$FF" -nostdin -v error -y $SRC "$@" "$f" >/dev/null 2>&1 && [ -s "$f" ]; }
+dec() { timeout 60 "$FF" -nostdin -v error -c:v "$1" -i "$2" -f null - >/dev/null 2>&1; }
 for c in h264 hevc av1; do enc "${c}_nvenc" && echo "enc_$c=1"; done
 mk h264.mp4 -c:v libx264 -pix_fmt yuv420p && dec h264_cuvid h264.mp4 && echo dec_h264=1
 mk hevc.mp4 -c:v libx265 -pix_fmt yuv420p -x265-params log-level=none && dec hevc_cuvid hevc.mp4 && echo dec_hevc=1
@@ -624,9 +624,9 @@ probe_gpu() {
         # GPU; step 4 then checks Jellyfin's own user can use it).
         say "Running a quick test with Jellyfin's own ffmpeg. This takes a minute or so, and nothing is left behind."
         if [ "$GPU_VENDOR" = nvidia ]; then
-            out=$(timeout 900 env FF="$N_FFMPEG" ${NV_PIN:+CUDA_VISIBLE_DEVICES=$NV_PIN} bash -c "$PROBE_NVIDIA" 2>&1)
+            out=$(timeout 900 env FF="$N_FFMPEG" ${NV_PIN:+CUDA_VISIBLE_DEVICES=$NV_PIN} bash -c "$PROBE_NVIDIA" 2>&1 </dev/null)
         else
-            out=$(timeout 900 env FF="$N_FFMPEG" RENDER="$GPU_RENDER" bash -c "$PROBE_VAAPI" 2>&1)
+            out=$(timeout 900 env FF="$N_FFMPEG" RENDER="$GPU_RENDER" bash -c "$PROBE_VAAPI" 2>&1 </dev/null)
         fi
     else
     say "Running a quick test with Jellyfin's own ffmpeg in a temporary container. This takes a minute or so, and nothing is left behind."
@@ -980,15 +980,15 @@ verify_in_container() {
     if [ "$GPU_VENDOR" = nvidia ]; then
         local c=h264; [[ ",$GPU_ENC," == *,h264,* ]] || c="${GPU_ENC%%,*}"
         if [ -n "$c" ]; then
-            test_cmd="/usr/lib/jellyfin-ffmpeg/ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=0.2 -c:v ${c}_nvenc -f null -"
+            test_cmd="/usr/lib/jellyfin-ffmpeg/ffmpeg -nostdin -v error -f lavfi -i testsrc2=s=320x240:r=25:d=0.2 -c:v ${c}_nvenc -f null -"
         else
-            test_cmd="/usr/lib/jellyfin-ffmpeg/ffmpeg -v error -init_hw_device cuda=cu -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -"
+            test_cmd="/usr/lib/jellyfin-ffmpeg/ffmpeg -nostdin -v error -init_hw_device cuda=cu -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -"
         fi
     else
         # linuxserver images run Jellyfin as "abc"; others as the image's USER.
         if docker exec "$CONTAINER" id abc >/dev/null 2>&1; then user=(-u abc)
         elif [ -n "$C_USER" ]; then user=(-u "$C_USER"); fi
-        test_cmd="/usr/lib/jellyfin-ffmpeg/ffmpeg -v error -init_hw_device vaapi=va:$GPU_RENDER -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -"
+        test_cmd="/usr/lib/jellyfin-ffmpeg/ffmpeg -nostdin -v error -init_hw_device vaapi=va:$GPU_RENDER -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -"
     fi
     JF_USER_ARGS=("${user[@]}")
     VERIFY_OUT=$(timeout 120 docker exec "${user[@]}" "$CONTAINER" sh -c "$test_cmd" 2>&1)
@@ -998,7 +998,7 @@ JF_USER_ARGS=()
 # installed at startup (linuxserver's DOCKER_MODS, e.g. jellyfin-opencl-intel)
 # are missing there. OpenCL is therefore also checked in the real container.
 opencl_in_container() {
-    timeout 120 docker exec "${JF_USER_ARGS[@]}" "$CONTAINER" /usr/lib/jellyfin-ffmpeg/ffmpeg -v error \
+    timeout 120 docker exec "${JF_USER_ARGS[@]}" "$CONTAINER" /usr/lib/jellyfin-ffmpeg/ffmpeg -nostdin -v error \
         -init_hw_device vaapi=va:"$GPU_RENDER" -init_hw_device opencl=ocl@va -f lavfi -i nullsrc=s=64x64:d=0.1 -f null - >/dev/null 2>&1
 }
 
@@ -1177,7 +1177,7 @@ else
 # CUDA_VISIBLE_DEVICES so Jellyfin (which uses the first card it sees) gets
 # the chosen one. Then Jellyfin's ffmpeg is run as that user to check.
 GPU_CHANGED=0
-native_run() { timeout 120 runuser -u "$N_USER" -- env ${NV_PIN:+CUDA_VISIBLE_DEVICES=$NV_PIN} "$@"; }
+native_run() { timeout 120 runuser -u "$N_USER" -- env ${NV_PIN:+CUDA_VISIBLE_DEVICES=$NV_PIN} "$@" </dev/null; }
 if [ "$GPU_VENDOR" = nvidia ]; then
     if [ -z "$NV_PIN" ]; then
         ok "NVIDIA cards need no extra access for a service; the driver handles it."
@@ -1233,16 +1233,19 @@ fi
 # can open the GPU.
 if [ "$GPU_VENDOR" = nvidia ]; then
     c=h264; [[ ",$GPU_ENC," == *,h264,* ]] || c="${GPU_ENC%%,*}"
-    if [ -n "$c" ]; then check=("$N_FFMPEG" -v error -f lavfi -i testsrc2=s=320x240:r=25:d=0.2 -c:v "${c}_nvenc" -f null -)
-    else check=("$N_FFMPEG" -v error -init_hw_device cuda=cu -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -); fi
+    if [ -n "$c" ]; then check=("$N_FFMPEG" -nostdin -v error -f lavfi -i testsrc2=s=320x240:r=25:d=0.2 -c:v "${c}_nvenc" -f null -)
+    else check=("$N_FFMPEG" -nostdin -v error -init_hw_device cuda=cu -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -); fi
 else
-    check=("$N_FFMPEG" -v error -init_hw_device "vaapi=va:$GPU_RENDER" -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -)
+    check=("$N_FFMPEG" -nostdin -v error -init_hw_device "vaapi=va:$GPU_RENDER" -f lavfi -i nullsrc=s=64x64:d=0.1 -f null -)
 fi
 if VERIFY_OUT=$(native_run "${check[@]}" 2>&1); then
     ok "Checked as the $N_USER user: Jellyfin's ffmpeg can use the GPU."
 else
+    verify_rc=$?
     detail "Error: $(printf '%s' "$VERIFY_OUT" | tail -2 | tr '\n' ' ')"
-    if [ "$GPU_VENDOR" = nvidia ]; then
+    if [ "$verify_rc" = 124 ]; then
+        die "Jellyfin's ffmpeg didn't finish within 2 minutes when run as the $N_USER user, so it hung rather than being refused the GPU. Try running it by hand to see where it stops: runuser -u $N_USER -- ${check[*]}"
+    elif [ "$GPU_VENDOR" = nvidia ]; then
         die "Jellyfin's ffmpeg can't use the NVIDIA card as the $N_USER user. Check that the NVIDIA driver works (nvidia-smi) and that /dev/nvidia* are readable by everyone."
     else
         die "Jellyfin's ffmpeg can't open $GPU_RENDER as the $N_USER user. Check its groups (id $N_USER) against the device's group (ls -l $GPU_RENDER)."
