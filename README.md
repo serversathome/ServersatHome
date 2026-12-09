@@ -30,6 +30,10 @@ Topics we cover:
 - 🌐 Networking, **VPNs**, **Cloudflare Tunnels**, **NetBird**, and homelab security
 - 🛠️ Real-world tutorials, scripts, and reference architectures
 
+## 🟢 Home Server Status
+
+The home server is online.
+
 ---
 
 ## 📺 Where to Find Us
