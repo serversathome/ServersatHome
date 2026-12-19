@@ -955,22 +955,24 @@ echo "Stacks launched."
 #
 # Containers talk to each other by container name over the shared "arr"
 # network (radarr, sonarr, qbittorrent, ...). This script talks to them from
-# the TrueNAS shell through the published ports on localhost.
+# the TrueNAS shell through the published ports on 127.0.0.1. Not "localhost":
+# it resolves to ::1 first, and on TrueNAS Docker resets IPv6 loopback
+# connections to published ports ("Connection reset by peer").
 # ============================================================================
 export ADMIN_USER ADMIN_PASS ADMIN_EMAIL
 
-QB_URL="http://localhost:8080"
-RADARR_URL="http://localhost:7878";   RADARR_INT="http://radarr:7878"
-SONARR_URL="http://localhost:8989";   SONARR_INT="http://sonarr:8989"
-PROWLARR_URL="http://localhost:9696"; PROWLARR_INT="http://prowlarr:9696"
-TRAWL_URL="http://localhost:8191";    TRAWL_INT="http://trawl:8191/"
-PROFILARR_URL="http://localhost:6868"
-JELLYFIN_URL="http://localhost:8096"; JELLYFIN_INT="http://jellyfin:8096"
-SEERR_URL="http://localhost:5055";    SEERR_INT="http://seerr:5055"
-BAZARR_URL="http://localhost:6767"
-QUI_URL="http://localhost:7476"
-TRACEARR_URL="http://localhost:3000"
-DOCKGE_URL="http://localhost:5001"
+QB_URL="http://127.0.0.1:8080"
+RADARR_URL="http://127.0.0.1:7878";   RADARR_INT="http://radarr:7878"
+SONARR_URL="http://127.0.0.1:8989";   SONARR_INT="http://sonarr:8989"
+PROWLARR_URL="http://127.0.0.1:9696"; PROWLARR_INT="http://prowlarr:9696"
+TRAWL_URL="http://127.0.0.1:8191";    TRAWL_INT="http://trawl:8191/"
+PROFILARR_URL="http://127.0.0.1:6868"
+JELLYFIN_URL="http://127.0.0.1:8096"; JELLYFIN_INT="http://jellyfin:8096"
+SEERR_URL="http://127.0.0.1:5055";    SEERR_INT="http://seerr:5055"
+BAZARR_URL="http://127.0.0.1:6767"
+QUI_URL="http://127.0.0.1:7476"
+TRACEARR_URL="http://127.0.0.1:3000"
+DOCKGE_URL="http://127.0.0.1:5001"
 QB_INT="http://qbittorrent:8080"
 
 # ── Shared *arr helpers (Radarr / Sonarr / Prowlarr share one API shape) ────

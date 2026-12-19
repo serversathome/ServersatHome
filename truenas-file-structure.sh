@@ -586,20 +586,21 @@ echo "Docker containers launched successfully!"
 #
 # Containers talk to each other by compose service name (radarr, sonarr,
 # qbittorrent, ...). This script talks to them from the TrueNAS shell through
-# the published ports on localhost.
+# the published ports on 127.0.0.1 (not "localhost", which resolves to ::1
+# first; Docker on TrueNAS resets IPv6 loopback connections to published ports).
 # ============================================================================
 export ADMIN_USER ADMIN_PASS ADMIN_EMAIL CONFIG_POOL MEDIA_POOL
 
-QB_URL="http://localhost:8080"
-RADARR_URL="http://localhost:7878";   RADARR_INT="http://radarr:7878"
-SONARR_URL="http://localhost:8989";   SONARR_INT="http://sonarr:8989"
-PROWLARR_URL="http://localhost:9696"; PROWLARR_INT="http://prowlarr:9696"
-FLARE_URL="http://localhost:8191";    FLARE_INT="http://flaresolverr:8191/"
-PROFILARR_URL="http://localhost:6868"
-JELLYFIN_URL="http://localhost:8096"
-SEERR_URL="http://localhost:5055"
-BAZARR_URL="http://localhost:6767"
-QUI_URL="http://localhost:7476"
+QB_URL="http://127.0.0.1:8080"
+RADARR_URL="http://127.0.0.1:7878";   RADARR_INT="http://radarr:7878"
+SONARR_URL="http://127.0.0.1:8989";   SONARR_INT="http://sonarr:8989"
+PROWLARR_URL="http://127.0.0.1:9696"; PROWLARR_INT="http://prowlarr:9696"
+FLARE_URL="http://127.0.0.1:8191";    FLARE_INT="http://flaresolverr:8191/"
+PROFILARR_URL="http://127.0.0.1:6868"
+JELLYFIN_URL="http://127.0.0.1:8096"
+SEERR_URL="http://127.0.0.1:5055"
+BAZARR_URL="http://127.0.0.1:6767"
+QUI_URL="http://127.0.0.1:7476"
 QB_INT="http://qbittorrent:8080"
 
 COOKIE_DIR=$(mktemp -d)
